@@ -632,24 +632,45 @@ func (r *ramPolicyResource) combinePolicyDocument(attachedPolicies []string) (co
 		}
 
 		finalStatement := strings.Trim(string(statementBytes), "[]")
-		currentLength += len(finalStatement)
+
+		// Marshaling may expand characters (e.g. "<", ">", "&" become "\u003c"),
+		// so a single statement can exceed the maximum length even though the
+		// original policy document does not. Such policy cannot be combined,
+		// attach it directly to the user instead.
+		if len(finalStatement)+policyKeywordLength > policyMaxLength {
+			excludedPolicies = append(excludedPolicies, &policyDetail{
+				PolicyName:     attachedPolicy.PolicyName,
+				PolicyDocument: types.StringValue(tempPolicyDocument),
+			})
+			continue
+		}
+
+		// The "," separator is only counted between statements within the same
+		// combined policy document, it must be included in the length check
+		// otherwise the combined document will exceed the maximum length.
+		separatorLength := 0
+		if currentPolicyStatement != "" {
+			separatorLength = 1
+		}
 
 		// Before further proceeding the current policy, we need to add a number
 		// of 'policyKeywordLength' to simulate the total length of completed
 		// policy to check whether it is already execeeded the max character
 		// length of 6144.
-		if (currentLength + policyKeywordLength) > policyMaxLength {
-			currentPolicyStatement = strings.TrimSuffix(currentPolicyStatement, ",")
+		if (currentLength + separatorLength + len(finalStatement) + policyKeywordLength) > policyMaxLength {
 			appendedPolicyStatement = append(appendedPolicyStatement, currentPolicyStatement)
-			currentPolicyStatement = finalStatement + ","
+			currentPolicyStatement = finalStatement
 			currentLength = len(finalStatement)
 		} else {
-			currentPolicyStatement += finalStatement + ","
+			if separatorLength > 0 {
+				currentPolicyStatement += ","
+			}
+			currentPolicyStatement += finalStatement
+			currentLength += len(finalStatement)
 		}
 	}
 
 	if len(currentPolicyStatement) > 0 {
-		currentPolicyStatement = strings.TrimSuffix(currentPolicyStatement, ",")
 		appendedPolicyStatement = append(appendedPolicyStatement, currentPolicyStatement)
 	}
 
