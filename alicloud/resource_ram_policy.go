@@ -46,6 +46,7 @@ type ramPolicyResourceModel struct {
 	AttachedPolicies       types.List      `tfsdk:"attached_policies"`
 	AttachedPoliciesDetail []*policyDetail `tfsdk:"attached_policies_detail"`
 	CombinedPolicesDetail  []*policyDetail `tfsdk:"combined_policies_detail"`
+	ExcludedPolicesDetail  []*policyDetail `tfsdk:"excluded_policies_detail"`
 	Policies               []*policyDetail `tfsdk:"policies"` // TODO: Remove in next version when 'Policies' is moved to CombinedPoliciesDetail.
 }
 
@@ -107,6 +108,24 @@ func (r *ramPolicyResource) Schema(_ context.Context, _ resource.SchemaRequest, 
 					},
 				},
 			},
+			"excluded_policies_detail": schema.ListNestedAttribute{
+				Description: "A list of policies that cannot be combined because a single " +
+					"statement already exceeds the maximum policy document length, they are " +
+					"attached directly to the user instead.",
+				Computed: true,
+				NestedObject: schema.NestedAttributeObject{
+					Attributes: map[string]schema.Attribute{
+						"policy_name": schema.StringAttribute{
+							Description: "The policy name.",
+							Computed:    true,
+						},
+						"policy_document": schema.StringAttribute{
+							Description: "The policy document of the RAM policy.",
+							Computed:    true,
+						},
+					},
+				},
+			},
 			// NOTE: Avoid using 'policies' in new implementations; use 'CombinedPolicies' instead.
 			// TODO: Remove in next version when 'Policies' is moved to CombinedPoliciesDetail.
 			"policies": schema.ListNestedAttribute{
@@ -144,7 +163,7 @@ func (r *ramPolicyResource) Create(ctx context.Context, req resource.CreateReque
 		return
 	}
 
-	combinedPolicies, attachedPolicies, errors := r.createPolicy(ctx, plan)
+	combinedPolicies, excludedPolicies, attachedPolicies, errors := r.createPolicy(ctx, plan)
 	addDiagnostics(
 		&resp.Diagnostics,
 		"error",
@@ -161,6 +180,7 @@ func (r *ramPolicyResource) Create(ctx context.Context, req resource.CreateReque
 	state.AttachedPolicies = plan.AttachedPolicies
 	state.AttachedPoliciesDetail = attachedPolicies
 	state.CombinedPolicesDetail = combinedPolicies
+	state.ExcludedPolicesDetail = excludedPolicies
 
 	err := r.attachPolicyToUser(state)
 	addDiagnostics(
@@ -215,6 +235,12 @@ func (r *ramPolicyResource) Read(ctx context.Context, req resource.ReadRequest, 
 		state.CombinedPolicesDetail = state.Policies
 		state.Policies = nil
 	}
+
+	// Earlier versions recorded the policies that are attached directly
+	// (because they cannot be combined) inside combined_policies_detail.
+	// Move them to excluded_policies_detail, otherwise removePolicy() would
+	// delete policies that are not created by this resource.
+	migrateLegacyExcludedPolicies(state)
 
 	// This state will be using to compare with the current state.
 	var oriState *ramPolicyResourceModel
@@ -317,6 +343,12 @@ func (r *ramPolicyResource) Update(ctx context.Context, req resource.UpdateReque
 		state.Policies = nil
 	}
 
+	// Earlier versions recorded the policies that are attached directly
+	// (because they cannot be combined) inside combined_policies_detail.
+	// Move them to excluded_policies_detail, otherwise removePolicy() would
+	// delete policies that are not created by this resource.
+	migrateLegacyExcludedPolicies(state)
+
 	// Make sure each of the attached policies are exist before removing the combined
 	// policies.
 	readAttachedPolicyNotExistErr, readAttachedPolicyErr := r.readAttachedPolicy(plan)
@@ -351,7 +383,7 @@ func (r *ramPolicyResource) Update(ctx context.Context, req resource.UpdateReque
 		return
 	}
 
-	combinedPolicies, attachedPolicies, errors := r.createPolicy(ctx, plan)
+	combinedPolicies, excludedPolicies, attachedPolicies, errors := r.createPolicy(ctx, plan)
 	addDiagnostics(
 		&resp.Diagnostics,
 		"error",
@@ -367,6 +399,7 @@ func (r *ramPolicyResource) Update(ctx context.Context, req resource.UpdateReque
 	state.AttachedPolicies = plan.AttachedPolicies
 	state.AttachedPoliciesDetail = attachedPolicies
 	state.CombinedPolicesDetail = combinedPolicies
+	state.ExcludedPolicesDetail = excludedPolicies
 
 	err := r.attachPolicyToUser(state)
 	addDiagnostics(
@@ -421,6 +454,12 @@ func (r *ramPolicyResource) Delete(ctx context.Context, req resource.DeleteReque
 		state.CombinedPolicesDetail = state.Policies
 		state.Policies = nil
 	}
+
+	// Earlier versions recorded the policies that are attached directly
+	// (because they cannot be combined) inside combined_policies_detail.
+	// Move them to excluded_policies_detail, otherwise removePolicy() would
+	// delete policies that are not created by this resource.
+	migrateLegacyExcludedPolicies(state)
 
 	removePolicyDiags := r.removePolicy(state)
 	resp.Diagnostics.Append(removePolicyDiags...)
@@ -514,14 +553,17 @@ func (r *ramPolicyResource) ImportState(ctx context.Context, req resource.Import
 //
 // Returns:
 //   - combinedPoliciesDetail: The combined policies detail to be recorded in state file.
+//   - excludedPoliciesDetail: The policies that cannot be combined because a single
+//     statement already exceeds the maximum policy document length, they are attached
+//     directly to the user instead and must never be deleted by this resource.
 //   - attachedPoliciesDetail: The attached policies detail to be recorded in state file.
 //   - errList: List of errors, return nil if no errors.
-func (r *ramPolicyResource) createPolicy(ctx context.Context, plan *ramPolicyResourceModel) (combinedPoliciesDetail []*policyDetail, attachedPoliciesDetail []*policyDetail, errList []error) {
+func (r *ramPolicyResource) createPolicy(ctx context.Context, plan *ramPolicyResourceModel) (combinedPoliciesDetail, excludedPoliciesDetail, attachedPoliciesDetail []*policyDetail, errList []error) {
 	var policies []string
 	plan.AttachedPolicies.ElementsAs(ctx, &policies, false)
-	combinedPolicyDocuments, excludedPolicies, attachedPoliciesDetail, errList := r.combinePolicyDocument(policies)
+	combinedPolicyDocuments, excludedPoliciesDetail, attachedPoliciesDetail, errList := r.combinePolicyDocument(policies)
 	if errList != nil {
-		return nil, nil, errList
+		return nil, nil, nil, errList
 	}
 
 	for i, policy := range combinedPolicyDocuments {
@@ -559,7 +601,7 @@ func (r *ramPolicyResource) createPolicy(ctx context.Context, plan *ramPolicyRes
 		reconnectBackoff := backoff.NewExponentialBackOff()
 		reconnectBackoff.MaxElapsedTime = 30 * time.Second
 		if err := backoff.Retry(createPolicy, reconnectBackoff); err != nil {
-			return nil, nil, []error{err}
+			return nil, nil, nil, []error{err}
 		}
 
 		if getPolicyResponse != nil {
@@ -575,11 +617,12 @@ func (r *ramPolicyResource) createPolicy(ctx context.Context, plan *ramPolicyRes
 		}
 	}
 
-	// These policies will be attached directly to the user since splitting the
-	// policy "statement" will be hitting the limitation of "maximum number of
-	// attached policies" easily.
-	combinedPoliciesDetail = append(combinedPoliciesDetail, excludedPolicies...)
-	return combinedPoliciesDetail, attachedPoliciesDetail, nil
+	// The excluded policies will be attached directly to the user since
+	// splitting the policy "statement" will be hitting the limitation of
+	// "maximum number of attached policies" easily. They are owned by others
+	// (system policies or custom policies managed elsewhere), so this
+	// resource attaches and detaches them but never deletes them.
+	return combinedPoliciesDetail, excludedPoliciesDetail, attachedPoliciesDetail, nil
 }
 
 // combinePolicyDocument combine the policy with custom logic.
@@ -631,6 +674,14 @@ func (r *ramPolicyResource) combinePolicyDocument(attachedPolicies []string) (co
 		}
 
 		finalStatement := strings.Trim(string(statementBytes), "[]")
+
+		// A policy without any statement (e.g. "Statement": [] or null)
+		// produces an empty string or the "null" literal after marshaling.
+		// Appending it would add a stray separator or a null entry into the
+		// combined policy document and make it invalid, skip such policy.
+		if finalStatement == "" || finalStatement == "null" {
+			continue
+		}
 
 		// Marshaling may expand characters (e.g. "<", ">", "&" become "\u003c"),
 		// so a single statement can exceed the maximum length even though the
@@ -842,6 +893,47 @@ func (r *ramPolicyResource) checkPoliciesDrift(newState, oriState *ramPolicyReso
 	return nil
 }
 
+// isCombinedPolicyName checks whether the policy name follows the
+// "<user_name>-<index>" naming pattern that this resource uses for the
+// combined policies it creates.
+func isCombinedPolicyName(userName, policyName string) bool {
+	prefix := userName + "-"
+	if !strings.HasPrefix(policyName, prefix) {
+		return false
+	}
+	index := strings.TrimPrefix(policyName, prefix)
+	if index == "" {
+		return false
+	}
+	for _, c := range index {
+		if c < '0' || c > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// migrateLegacyExcludedPolicies moves the policies that earlier versions of
+// this resource recorded inside combined_policies_detail even though they
+// are attached directly (because they cannot be combined) over to
+// excluded_policies_detail, so removePolicy() will only detach them instead
+// of deleting policies that are not created by this resource.
+func migrateLegacyExcludedPolicies(state *ramPolicyResourceModel) {
+	if len(state.CombinedPolicesDetail) == 0 {
+		return
+	}
+
+	combinedPoliciesDetail := make([]*policyDetail, 0)
+	for _, policy := range state.CombinedPolicesDetail {
+		if isCombinedPolicyName(state.UserName.ValueString(), policy.PolicyName.ValueString()) {
+			combinedPoliciesDetail = append(combinedPoliciesDetail, policy)
+		} else {
+			state.ExcludedPolicesDetail = append(state.ExcludedPolicesDetail, policy)
+		}
+	}
+	state.CombinedPolicesDetail = combinedPoliciesDetail
+}
+
 // removePolicy will detach and delete the combined policies from user.
 //
 // Parameters:
@@ -886,6 +978,49 @@ func (r *ramPolicyResource) removePolicy(state *ramPolicyResourceModel) diag.Dia
 			}
 		}
 	}
+
+	// The excluded policies are not created by this resource, they are owned
+	// by others (system policies or custom policies managed elsewhere), so
+	// only detach them from the user and never delete them. The policy type
+	// is not recorded in state, so try both "Custom" and "System".
+	for _, excludedPolicy := range state.ExcludedPolicesDetail {
+		removeExcludedPolicy := func() error {
+			runtime := &util.RuntimeOptions{}
+			for _, policyType := range []string{"Custom", "System"} {
+				detachPolicyFromUserRequest := &alicloudRamClient.DetachPolicyFromUserRequest{
+					PolicyType: tea.String(policyType),
+					PolicyName: tea.String(excludedPolicy.PolicyName.ValueString()),
+					UserName:   tea.String(state.UserName.ValueString()),
+				}
+				if _, err := r.client.DetachPolicyFromUserWithOptions(detachPolicyFromUserRequest, runtime); err != nil {
+					if tea.StringValue(err.(*tea.SDKError).Code) == "EntityNotExist.Policy" {
+						// The policy does not exist with this type, continue
+						// to next policy type.
+						continue
+					}
+					if tea.StringValue(err.(*tea.SDKError).Code) == "EntityNotExist.User.Policy" {
+						// The policy is not attached to the user, nothing to detach.
+						return nil
+					}
+					return handleAPIError(err)
+				}
+				return nil
+			}
+			// The policy no longer exists (deleted outside of Terraform),
+			// its attachment to the user is gone as well, nothing to detach.
+			return nil
+		}
+		reconnectBackoff := backoff.NewExponentialBackOff()
+		reconnectBackoff.MaxElapsedTime = 30 * time.Second
+		if err := backoff.Retry(removeExcludedPolicy, reconnectBackoff); err != nil {
+			return diag.Diagnostics{
+				diag.NewErrorDiagnostic(
+					"[API ERROR] Failed to Detach Excluded Policy",
+					err.Error(),
+				),
+			}
+		}
+	}
 	return nil
 }
 
@@ -913,6 +1048,45 @@ func (r *ramPolicyResource) attachPolicyToUser(state *ramPolicyResourceModel) (e
 				if tea.StringValue(err.(*tea.SDKError).Code) != "EntityAlreadyExists.User.Policy" {
 					return handleAPIError(err)
 				}
+			}
+		}
+
+		// The excluded policies are attached directly to the user instead of
+		// being combined. They can be system policies or custom policies,
+		// and the type is not recorded in state, so try "Custom" first and
+		// fall back to "System".
+		for _, excludedPolicy := range state.ExcludedPolicesDetail {
+			attached := false
+			var lastErr error
+			for _, policyType := range []string{"Custom", "System"} {
+				attachPolicyToUserRequest := &alicloudRamClient.AttachPolicyToUserRequest{
+					PolicyType: tea.String(policyType),
+					PolicyName: tea.String(excludedPolicy.PolicyName.ValueString()),
+					UserName:   tea.String(state.UserName.ValueString()),
+				}
+
+				runtime := &util.RuntimeOptions{}
+				_, err := r.client.AttachPolicyToUserWithOptions(attachPolicyToUserRequest, runtime)
+				if err == nil {
+					attached = true
+					break
+				}
+				if tea.StringValue(err.(*tea.SDKError).Code) == "EntityAlreadyExists.User.Policy" {
+					// The policy is already attached to the user.
+					attached = true
+					break
+				}
+				if tea.StringValue(err.(*tea.SDKError).Code) == "EntityNotExist.Policy" {
+					// The policy does not exist with this type, continue
+					// to next policy type.
+					lastErr = err
+					continue
+				}
+				return handleAPIError(err)
+			}
+			if !attached {
+				// The policy does not exist as either Custom or System policy.
+				return handleAPIError(lastErr)
 			}
 		}
 		return nil
