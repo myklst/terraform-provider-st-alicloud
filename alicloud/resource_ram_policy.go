@@ -602,7 +602,6 @@ func (r *ramPolicyResource) combinePolicyDocument(attachedPolicies []string) (co
 		return nil, nil, nil, errList
 	}
 
-	currentLength := 0
 	currentPolicyStatement := ""
 	appendedPolicyStatement := make([]string, 0)
 
@@ -656,17 +655,17 @@ func (r *ramPolicyResource) combinePolicyDocument(attachedPolicies []string) (co
 		// Before further proceeding the current policy, we need to add a number
 		// of 'policyKeywordLength' to simulate the total length of completed
 		// policy to check whether it is already execeeded the max character
-		// length of 6144.
-		if (currentLength + separatorLength + len(finalStatement) + policyKeywordLength) > policyMaxLength {
+		// length of 6144. The length of 'currentPolicyStatement' already
+		// includes every separator within it, so the whole combined document
+		// length is fully covered by this check.
+		if (len(currentPolicyStatement) + separatorLength + len(finalStatement) + policyKeywordLength) > policyMaxLength {
 			appendedPolicyStatement = append(appendedPolicyStatement, currentPolicyStatement)
 			currentPolicyStatement = finalStatement
-			currentLength = len(finalStatement)
 		} else {
 			if separatorLength > 0 {
 				currentPolicyStatement += ","
 			}
 			currentPolicyStatement += finalStatement
-			currentLength += len(finalStatement)
 		}
 	}
 
