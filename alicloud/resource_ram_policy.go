@@ -546,8 +546,11 @@ func (r *ramPolicyResource) ImportState(ctx context.Context, req resource.Import
 }
 
 // ModifyPlan validates that the policies in attached_policies exist on AliCloud
-// during planning, so that referencing a policy that does not exist is caught
-// in terraform plan instead of failing during terraform apply.
+// during planning and reports missing ones as warnings, so that referencing a
+// policy that does not exist is visible in terraform plan before it fails
+// during terraform apply. The validation never blocks the plan with an error
+// because policies created by other resources in the same apply cannot be
+// detected during planning.
 //
 // Parameters:
 //   - ctx: Context.
@@ -601,19 +604,21 @@ func (r *ramPolicyResource) ModifyPlan(ctx context.Context, req resource.ModifyP
 	}
 
 	if len(missingPolicies) > 0 {
-		resp.Diagnostics.AddError(
-			"[PLAN ERROR] Attached Policies Not Found",
+		resp.Diagnostics.AddWarning(
+			"[PLAN WARNING] Attached Policies Not Found",
 			fmt.Sprintf(
 				"The following attached policies do not exist on AliCloud: [%s]. "+
-					"Please check the policy names in attached_policies.",
+					"If they are created by other resources in the same apply, this warning can be ignored "+
+					"and they will be validated again during apply. "+
+					"Otherwise, please check the policy names in attached_policies.",
 				strings.Join(missingPolicies, ", "),
 			),
 		)
 	}
 	if len(invalidPolicies) > 0 {
-		resp.Diagnostics.AddError(
-			"[PLAN ERROR] Failed to Validate Attached Policies",
-			strings.Join(invalidPolicies, "\n"),
+		resp.Diagnostics.AddWarning(
+			"[PLAN WARNING] Failed to Validate Attached Policies",
+			strings.Join(invalidPolicies, "\n")+"\nThe policies will be validated again during apply.",
 		)
 	}
 }
