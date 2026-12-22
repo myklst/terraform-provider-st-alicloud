@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/cenkalti/backoff/v4"
@@ -40,6 +41,14 @@ func NewRamPolicyResource() resource.Resource {
 
 type ramPolicyResource struct {
 	client *alicloudRamClient.Client
+
+	// policyExistenceCache caches plan-time policy existence checks for the
+	// lifetime of the provider process (a single terraform command), so the
+	// same policy name is only checked once even when many resources
+	// reference it in the same plan. Only definitive results are cached,
+	// unexpected API errors are not.
+	policyExistenceCache     map[string]bool
+	policyExistenceCacheLock sync.Mutex
 }
 
 type ramPolicyResourceModel struct {
@@ -546,11 +555,11 @@ func (r *ramPolicyResource) ImportState(ctx context.Context, req resource.Import
 }
 
 // ModifyPlan validates that the policies in attached_policies exist on AliCloud
-// during planning and reports missing ones as warnings, so that referencing a
-// policy that does not exist is visible in terraform plan before it fails
-// during terraform apply. The validation never blocks the plan with an error
-// because policies created by other resources in the same apply cannot be
-// detected during planning.
+// during planning and reports missing ones as errors with their count and
+// names, so that referencing a policy that does not exist is caught in
+// terraform plan before it fails during terraform apply. Note that policies
+// created by other resources in the same apply cannot be detected during
+// planning, such plans fail and the policies must be applied first.
 //
 // Parameters:
 //   - ctx: Context.
@@ -604,14 +613,14 @@ func (r *ramPolicyResource) ModifyPlan(ctx context.Context, req resource.ModifyP
 	}
 
 	if len(missingPolicies) > 0 {
-		resp.Diagnostics.AddWarning(
-			"[PLAN WARNING] Attached Policies Not Found",
+		resp.Diagnostics.AddError(
+			"[PLAN ERROR] Attached Policies Not Found",
 			fmt.Sprintf(
-				"The following attached policies do not exist on AliCloud: [%s]. "+
-					"If they are created by other resources in the same apply, this warning can be ignored "+
-					"and they will be validated again during apply. "+
-					"Otherwise, please check the policy names in attached_policies.",
-				strings.Join(missingPolicies, ", "),
+				"%d attached policies do not exist on AliCloud: [%s]. "+
+					"Please check the policy names in attached_policies. "+
+					"If these policies are created by other resources in the same apply, "+
+					"apply those resources first and then run the plan again.",
+				len(missingPolicies), strings.Join(missingPolicies, ", "),
 			),
 		)
 	}
@@ -672,7 +681,8 @@ func policyNamesEqual(a, b types.List) (equal bool) {
 }
 
 // policyExists checks whether the policy exists on AliCloud as either a
-// Custom or System policy.
+// Custom or System policy. The result is cached for the lifetime of the
+// provider process, unexpected API errors are not cached.
 //
 // Parameters:
 //   - policyName: The name of the policy.
@@ -681,13 +691,23 @@ func policyNamesEqual(a, b types.List) (equal bool) {
 //   - exists: Whether the policy exists.
 //   - err: Error.
 func (r *ramPolicyResource) policyExists(policyName string) (exists bool, err error) {
+	policyName = strings.Trim(policyName, "\"")
+
+	r.policyExistenceCacheLock.Lock()
+	cached, ok := r.policyExistenceCache[policyName]
+	r.policyExistenceCacheLock.Unlock()
+	if ok {
+		return cached, nil
+	}
+
 	runtime := &util.RuntimeOptions{}
 	for _, policyType := range []string{"Custom", "System"} {
 		_, err = r.client.GetPolicyWithOptions(&alicloudRamClient.GetPolicyRequest{
-			PolicyName: tea.String(strings.Trim(policyName, "\"")),
+			PolicyName: tea.String(policyName),
 			PolicyType: tea.String(policyType),
 		}, runtime)
 		if err == nil {
+			r.setPolicyExistenceCache(policyName, true)
 			return true, nil
 		}
 		if tea.StringValue(err.(*tea.SDKError).Code) == "EntityNotExist.Policy" {
@@ -695,7 +715,23 @@ func (r *ramPolicyResource) policyExists(policyName string) (exists bool, err er
 		}
 		return false, err
 	}
+	r.setPolicyExistenceCache(policyName, false)
 	return false, nil
+}
+
+// setPolicyExistenceCache stores a definitive policy existence result in the
+// cache.
+//
+// Parameters:
+//   - policyName: The name of the policy.
+//   - exists: Whether the policy exists.
+func (r *ramPolicyResource) setPolicyExistenceCache(policyName string, exists bool) {
+	r.policyExistenceCacheLock.Lock()
+	defer r.policyExistenceCacheLock.Unlock()
+	if r.policyExistenceCache == nil {
+		r.policyExistenceCache = make(map[string]bool)
+	}
+	r.policyExistenceCache[policyName] = exists
 }
 
 // createPolicy will create the combined policy and return the attached policies
