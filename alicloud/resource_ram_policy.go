@@ -238,12 +238,6 @@ func (r *ramPolicyResource) Read(ctx context.Context, req resource.ReadRequest, 
 		state.Policies = nil
 	}
 
-	// Earlier versions recorded the policies that are attached directly
-	// (because they cannot be combined) inside combined_policies_detail.
-	// Move them to excluded_policies_detail, otherwise removePolicy() would
-	// delete policies that are not created by this resource.
-	migrateLegacyExcludedPolicies(state)
-
 	// This state will be using to compare with the current state.
 	var oriState *ramPolicyResourceModel
 	getOriStateDiags := req.State.Get(ctx, &oriState)
@@ -344,12 +338,6 @@ func (r *ramPolicyResource) Update(ctx context.Context, req resource.UpdateReque
 		state.CombinedPolicesDetail = state.Policies
 		state.Policies = nil
 	}
-
-	// Earlier versions recorded the policies that are attached directly
-	// (because they cannot be combined) inside combined_policies_detail.
-	// Move them to excluded_policies_detail, otherwise removePolicy() would
-	// delete policies that are not created by this resource.
-	migrateLegacyExcludedPolicies(state)
 
 	// Make sure each of the attached policies are exist before removing the combined
 	// policies.
@@ -456,12 +444,6 @@ func (r *ramPolicyResource) Delete(ctx context.Context, req resource.DeleteReque
 		state.CombinedPolicesDetail = state.Policies
 		state.Policies = nil
 	}
-
-	// Earlier versions recorded the policies that are attached directly
-	// (because they cannot be combined) inside combined_policies_detail.
-	// Move them to excluded_policies_detail, otherwise removePolicy() would
-	// delete policies that are not created by this resource.
-	migrateLegacyExcludedPolicies(state)
 
 	removePolicyDiags := r.removePolicy(state)
 	resp.Diagnostics.Append(removePolicyDiags...)
@@ -1122,47 +1104,6 @@ func (r *ramPolicyResource) checkPoliciesDrift(newState, oriState *ramPolicyReso
 	}
 
 	return nil
-}
-
-// isCombinedPolicyName checks whether the policy name follows the
-// "<user_name>-<index>" naming pattern that this resource uses for the
-// combined policies it creates.
-func isCombinedPolicyName(userName, policyName string) bool {
-	prefix := userName + "-"
-	if !strings.HasPrefix(policyName, prefix) {
-		return false
-	}
-	index := strings.TrimPrefix(policyName, prefix)
-	if index == "" {
-		return false
-	}
-	for _, c := range index {
-		if c < '0' || c > '9' {
-			return false
-		}
-	}
-	return true
-}
-
-// migrateLegacyExcludedPolicies moves the policies that earlier versions of
-// this resource recorded inside combined_policies_detail even though they
-// are attached directly (because they cannot be combined) over to
-// excluded_policies_detail, so removePolicy() will only detach them instead
-// of deleting policies that are not created by this resource.
-func migrateLegacyExcludedPolicies(state *ramPolicyResourceModel) {
-	if len(state.CombinedPolicesDetail) == 0 {
-		return
-	}
-
-	combinedPoliciesDetail := make([]*policyDetail, 0)
-	for _, policy := range state.CombinedPolicesDetail {
-		if isCombinedPolicyName(state.UserName.ValueString(), policy.PolicyName.ValueString()) {
-			combinedPoliciesDetail = append(combinedPoliciesDetail, policy)
-		} else {
-			state.ExcludedPolicesDetail = append(state.ExcludedPolicesDetail, policy)
-		}
-	}
-	state.CombinedPolicesDetail = combinedPoliciesDetail
 }
 
 // removePolicy will detach and delete the combined policies from user.
