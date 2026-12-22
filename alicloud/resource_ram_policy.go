@@ -31,6 +31,7 @@ var (
 	_ resource.Resource                = &ramPolicyResource{}
 	_ resource.ResourceWithConfigure   = &ramPolicyResource{}
 	_ resource.ResourceWithImportState = &ramPolicyResource{}
+	_ resource.ResourceWithModifyPlan  = &ramPolicyResource{}
 )
 
 func NewRamPolicyResource() resource.Resource {
@@ -544,6 +545,150 @@ func (r *ramPolicyResource) ImportState(ctx context.Context, req resource.Import
 	}
 }
 
+// ModifyPlan validates that the policies in attached_policies exist on AliCloud
+// during planning, so that referencing a policy that does not exist is caught
+// in terraform plan instead of failing during terraform apply.
+//
+// Parameters:
+//   - ctx: Context.
+//   - req: The modify plan request.
+//   - resp: The modify plan response.
+func (r *ramPolicyResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
+	// Skip validation if the provider is not configured, e.g. terraform validate.
+	if r.client == nil {
+		return
+	}
+
+	// Skip destroy plans, destroy must not be blocked by validation.
+	if req.Plan.Raw.IsNull() {
+		return
+	}
+
+	var plan *ramPolicyResourceModel
+	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+
+	// Skip plans where attached_policies did not change, the policies are
+	// validated again during apply and missing policies (deleted outside of
+	// Terraform) are already reported by Read() during refresh.
+	if !req.State.Raw.IsNull() {
+		var state *ramPolicyResourceModel
+		resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
+		if resp.Diagnostics.HasError() {
+			return
+		}
+		if policyNamesEqual(plan.AttachedPolicies, state.AttachedPolicies) {
+			return
+		}
+	}
+
+	var missingPolicies, invalidPolicies []string
+	for _, policyName := range knownAttachedPolicies(plan.AttachedPolicies) {
+		exists, err := r.policyExists(policyName)
+		if err != nil {
+			invalidPolicies = append(invalidPolicies, fmt.Sprintf("%s: %v", policyName, err))
+			continue
+		}
+		if !exists {
+			missingPolicies = append(missingPolicies, policyName)
+		}
+	}
+
+	if len(missingPolicies) > 0 {
+		resp.Diagnostics.AddError(
+			"[PLAN ERROR] Attached Policies Not Found",
+			fmt.Sprintf(
+				"The following attached policies do not exist on AliCloud: [%s]. "+
+					"Please check the policy names in attached_policies.",
+				strings.Join(missingPolicies, ", "),
+			),
+		)
+	}
+	if len(invalidPolicies) > 0 {
+		resp.Diagnostics.AddError(
+			"[PLAN ERROR] Failed to Validate Attached Policies",
+			strings.Join(invalidPolicies, "\n"),
+		)
+	}
+}
+
+// knownAttachedPolicies extracts the policy names that are already known
+// during planning, unknown values (e.g. references to resources that are
+// created in the same apply) are skipped.
+//
+// Parameters:
+//   - attachedPolicies: The attached policies list from plan or state.
+//
+// Returns:
+//   - policies: List of the known policy names.
+func knownAttachedPolicies(attachedPolicies types.List) (policies []string) {
+	if attachedPolicies.IsNull() || attachedPolicies.IsUnknown() {
+		return nil
+	}
+	policies = make([]string, 0, len(attachedPolicies.Elements()))
+	for _, element := range attachedPolicies.Elements() {
+		policy, ok := element.(types.String)
+		if !ok || policy.IsNull() || policy.IsUnknown() {
+			continue
+		}
+		policies = append(policies, strings.Trim(policy.ValueString(), "\""))
+	}
+	return policies
+}
+
+// policyNamesEqual compares the known policy names of two attached policies
+// lists.
+//
+// Parameters:
+//   - a: The first attached policies list.
+//   - b: The second attached policies list.
+//
+// Returns:
+//   - equal: Whether both lists contain the same known policy names in the
+//     same order.
+func policyNamesEqual(a, b types.List) (equal bool) {
+	aPolicies := knownAttachedPolicies(a)
+	bPolicies := knownAttachedPolicies(b)
+	if len(aPolicies) != len(bPolicies) {
+		return false
+	}
+	for i := range aPolicies {
+		if aPolicies[i] != bPolicies[i] {
+			return false
+		}
+	}
+	return true
+}
+
+// policyExists checks whether the policy exists on AliCloud as either a
+// Custom or System policy.
+//
+// Parameters:
+//   - policyName: The name of the policy.
+//
+// Returns:
+//   - exists: Whether the policy exists.
+//   - err: Error.
+func (r *ramPolicyResource) policyExists(policyName string) (exists bool, err error) {
+	runtime := &util.RuntimeOptions{}
+	for _, policyType := range []string{"Custom", "System"} {
+		_, err = r.client.GetPolicyWithOptions(&alicloudRamClient.GetPolicyRequest{
+			PolicyName: tea.String(strings.Trim(policyName, "\"")),
+			PolicyType: tea.String(policyType),
+		}, runtime)
+		if err == nil {
+			return true, nil
+		}
+		if tea.StringValue(err.(*tea.SDKError).Code) == "EntityNotExist.Policy" {
+			continue
+		}
+		return false, err
+	}
+	return false, nil
+}
+
 // createPolicy will create the combined policy and return the attached policies
 // details to be saved in state for comparing in Read() function.
 //
@@ -645,6 +790,26 @@ func (r *ramPolicyResource) combinePolicyDocument(attachedPolicies []string) (co
 		return nil, nil, nil, errList
 	}
 
+	combinedPolicyDocuments, excludedPolicyDetails, errs := combinePolicyStatements(attachedPoliciesDetail)
+	if errs != nil {
+		return nil, nil, nil, errs
+	}
+
+	return combinedPolicyDocuments, excludedPolicyDetails, attachedPoliciesDetail, nil
+}
+
+// combinePolicyStatements combines the statements of the fetched policies into
+// as few policy documents as possible without exceeding the maximum policy
+// document length.
+//
+// Parameters:
+//   - attachedPoliciesDetail: List of fetched policies detail to be combined.
+//
+// Returns:
+//   - combinedPolicyDocument: The completed policy documents after combining the policies.
+//   - excludedPolicies: The policies that cannot be combined, they are attached to the user directly instead.
+//   - errList: List of errors, return nil if no errors.
+func combinePolicyStatements(attachedPoliciesDetail []*policyDetail) (combinedPolicyDocument []string, excludedPolicies []*policyDetail, errList []error) {
 	currentPolicyStatement := ""
 	appendedPolicyStatement := make([]string, 0)
 
@@ -664,13 +829,13 @@ func (r *ramPolicyResource) combinePolicyDocument(attachedPolicies []string) (co
 		var data map[string]interface{}
 		if err := json.Unmarshal([]byte(tempPolicyDocument), &data); err != nil {
 			errList = append(errList, err)
-			return nil, nil, nil, errList
+			return nil, nil, errList
 		}
 
 		statementBytes, err := json.Marshal(data["Statement"])
 		if err != nil {
 			errList = append(errList, err)
-			return nil, nil, nil, errList
+			return nil, nil, errList
 		}
 
 		finalStatement := strings.Trim(string(statementBytes), "[]")
@@ -728,7 +893,7 @@ func (r *ramPolicyResource) combinePolicyDocument(attachedPolicies []string) (co
 		combinedPolicyDocument = append(combinedPolicyDocument, fmt.Sprintf(`{"Version":"1","Statement":[%v]}`, policyStatement))
 	}
 
-	return combinedPolicyDocument, excludedPolicies, attachedPoliciesDetail, nil
+	return combinedPolicyDocument, excludedPolicies, nil
 }
 
 // readCombinedPolicy will read the combined policy details.
