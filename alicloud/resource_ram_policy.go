@@ -564,8 +564,12 @@ func (r *ramPolicyResource) ModifyPlan(ctx context.Context, req resource.ModifyP
 		return
 	}
 
-	var plan *ramPolicyResourceModel
-	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
+	// Only read the attached_policies attribute instead of the whole resource
+	// model. The computed attributes (e.g. attached_policies_detail) are still
+	// unknown during planning and cannot be decoded into the concrete
+	// policyDetail struct slices of the resource model.
+	var planAttachedPolicies types.List
+	resp.Diagnostics.Append(req.Plan.GetAttribute(ctx, path.Root("attached_policies"), &planAttachedPolicies)...)
 	if resp.Diagnostics.HasError() {
 		return
 	}
@@ -574,18 +578,18 @@ func (r *ramPolicyResource) ModifyPlan(ctx context.Context, req resource.ModifyP
 	// validated again during apply and missing policies (deleted outside of
 	// Terraform) are already reported by Read() during refresh.
 	if !req.State.Raw.IsNull() {
-		var state *ramPolicyResourceModel
-		resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
+		var stateAttachedPolicies types.List
+		resp.Diagnostics.Append(req.State.GetAttribute(ctx, path.Root("attached_policies"), &stateAttachedPolicies)...)
 		if resp.Diagnostics.HasError() {
 			return
 		}
-		if policyNamesEqual(plan.AttachedPolicies, state.AttachedPolicies) {
+		if policyNamesEqual(planAttachedPolicies, stateAttachedPolicies) {
 			return
 		}
 	}
 
 	var missingPolicies, invalidPolicies []string
-	for _, policyName := range knownAttachedPolicies(plan.AttachedPolicies) {
+	for _, policyName := range knownAttachedPolicies(planAttachedPolicies) {
 		exists, err := r.policyExists(policyName)
 		if err != nil {
 			invalidPolicies = append(invalidPolicies, fmt.Sprintf("%s: %v", policyName, err))
