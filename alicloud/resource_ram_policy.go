@@ -41,14 +41,6 @@ func NewRamPolicyResource() resource.Resource {
 
 type ramPolicyResource struct {
 	client *alicloudRamClient.Client
-
-	// policyExistenceCache caches plan-time policy existence checks for the
-	// lifetime of the provider process (a single terraform command), so the
-	// same policy name is only checked once even when many resources
-	// reference it in the same plan. Only definitive results are cached,
-	// unexpected API errors are not.
-	policyExistenceCache     map[string]bool
-	policyExistenceCacheLock sync.Mutex
 }
 
 type ramPolicyResourceModel struct {
@@ -680,6 +672,51 @@ func policyNamesEqual(a, b types.List) (equal bool) {
 	return true
 }
 
+// policyExistenceCache caches plan-time policy existence results for the
+// lifetime of the provider process (a single terraform command), so the
+// same policy name is only checked once even when many resources reference
+// it in the same plan. Only definitive results are cached, unexpected API
+// errors are not. Resource instances are created fresh for every RPC by
+// the framework, so the cache must live outside the resource instance.
+type policyExistenceCache struct {
+	mu       sync.Mutex
+	policies map[string]bool
+}
+
+// policyExistenceCaches holds one policyExistenceCache per RAM client, the
+// client is shared between all resources of one provider configuration, so
+// each configuration (e.g. different accounts) has an isolated cache.
+var policyExistenceCaches sync.Map
+
+// get returns the cached existence result for the policy.
+//
+// Parameters:
+//   - policyName: The name of the policy.
+//
+// Returns:
+//   - exists: The cached existence result.
+//   - cached: Whether a result is cached.
+func (c *policyExistenceCache) get(policyName string) (exists, cached bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	exists, cached = c.policies[policyName]
+	return
+}
+
+// set stores a definitive existence result for the policy.
+//
+// Parameters:
+//   - policyName: The name of the policy.
+//   - exists: Whether the policy exists.
+func (c *policyExistenceCache) set(policyName string, exists bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.policies == nil {
+		c.policies = make(map[string]bool)
+	}
+	c.policies[policyName] = exists
+}
+
 // policyExists checks whether the policy exists on AliCloud as either a
 // Custom or System policy. The result is cached for the lifetime of the
 // provider process, unexpected API errors are not cached.
@@ -693,10 +730,9 @@ func policyNamesEqual(a, b types.List) (equal bool) {
 func (r *ramPolicyResource) policyExists(policyName string) (exists bool, err error) {
 	policyName = strings.Trim(policyName, "\"")
 
-	r.policyExistenceCacheLock.Lock()
-	cached, ok := r.policyExistenceCache[policyName]
-	r.policyExistenceCacheLock.Unlock()
-	if ok {
+	cache, _ := policyExistenceCaches.LoadOrStore(r.client, &policyExistenceCache{})
+	policyCache := cache.(*policyExistenceCache)
+	if cached, ok := policyCache.get(policyName); ok {
 		return cached, nil
 	}
 
@@ -707,7 +743,7 @@ func (r *ramPolicyResource) policyExists(policyName string) (exists bool, err er
 			PolicyType: tea.String(policyType),
 		}, runtime)
 		if err == nil {
-			r.setPolicyExistenceCache(policyName, true)
+			policyCache.set(policyName, true)
 			return true, nil
 		}
 		if tea.StringValue(err.(*tea.SDKError).Code) == "EntityNotExist.Policy" {
@@ -715,23 +751,8 @@ func (r *ramPolicyResource) policyExists(policyName string) (exists bool, err er
 		}
 		return false, err
 	}
-	r.setPolicyExistenceCache(policyName, false)
+	policyCache.set(policyName, false)
 	return false, nil
-}
-
-// setPolicyExistenceCache stores a definitive policy existence result in the
-// cache.
-//
-// Parameters:
-//   - policyName: The name of the policy.
-//   - exists: Whether the policy exists.
-func (r *ramPolicyResource) setPolicyExistenceCache(policyName string, exists bool) {
-	r.policyExistenceCacheLock.Lock()
-	defer r.policyExistenceCacheLock.Unlock()
-	if r.policyExistenceCache == nil {
-		r.policyExistenceCache = make(map[string]bool)
-	}
-	r.policyExistenceCache[policyName] = exists
 }
 
 // createPolicy will create the combined policy and return the attached policies
