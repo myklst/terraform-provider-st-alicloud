@@ -531,9 +531,7 @@ func (r *ramPolicyResource) ImportState(ctx context.Context, req resource.Import
 // ModifyPlan validates that the policies in attached_policies exist on AliCloud
 // during planning and reports missing ones as errors with their count and
 // names, so that referencing a policy that does not exist is caught in
-// terraform plan before it fails during terraform apply. Note that policies
-// created by other resources in the same apply cannot be detected during
-// planning, such plans fail and the policies must be applied first.
+// terraform plan before it fails during terraform apply. 
 //
 // Parameters:
 //   - ctx: Context.
