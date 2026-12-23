@@ -165,7 +165,20 @@ func (r *ramPolicyResource) Create(ctx context.Context, req resource.CreateReque
 		return
 	}
 
-	combinedPolicies, excludedPolicies, attachedPolicies, errors := r.createPolicy(ctx, plan)
+	attachedPoliciesDetail, fetchNotExistErrs, fetchUnexpectedErrs := r.fetchPolicies(knownAttachedPolicies(plan.AttachedPolicies), []string{"Custom", "System"})
+	fetchErrs := append(fetchNotExistErrs, fetchUnexpectedErrs...)
+	addDiagnostics(
+		&resp.Diagnostics,
+		"error",
+		"[API ERROR] Failed to Create the Policy.",
+		fetchErrs,
+		"",
+	)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+
+	combinedPolicies, excludedPolicies, errors := r.createPolicy(ctx, plan, attachedPoliciesDetail)
 	addDiagnostics(
 		&resp.Diagnostics,
 		"error",
@@ -180,7 +193,7 @@ func (r *ramPolicyResource) Create(ctx context.Context, req resource.CreateReque
 	state := &ramPolicyResourceModel{}
 	state.UserName = plan.UserName
 	state.AttachedPolicies = plan.AttachedPolicies
-	state.AttachedPoliciesDetail = attachedPolicies
+	state.AttachedPoliciesDetail = attachedPoliciesDetail
 	state.CombinedPolicesDetail = combinedPolicies
 	state.ExcludedPolicesDetail = excludedPolicies
 
@@ -339,9 +352,11 @@ func (r *ramPolicyResource) Update(ctx context.Context, req resource.UpdateReque
 		state.Policies = nil
 	}
 
-	// Make sure each of the attached policies are exist before removing the combined
-	// policies.
-	readAttachedPolicyNotExistErr, readAttachedPolicyErr := r.readAttachedPolicy(plan)
+	// Make sure each of the attached policies are exist before removing the
+	// combined policies. The fetched details are reused by createPolicy() to
+	// combine the policy documents, so the attached policies are only
+	// fetched from AliCloud once per update.
+	attachedPoliciesDetail, readAttachedPolicyNotExistErr, readAttachedPolicyErr := r.fetchPolicies(knownAttachedPolicies(plan.AttachedPolicies), []string{"Custom", "System"})
 	addDiagnostics(
 		&resp.Diagnostics,
 		"error",
@@ -373,7 +388,7 @@ func (r *ramPolicyResource) Update(ctx context.Context, req resource.UpdateReque
 		return
 	}
 
-	combinedPolicies, excludedPolicies, attachedPolicies, errors := r.createPolicy(ctx, plan)
+	combinedPolicies, excludedPolicies, errors := r.createPolicy(ctx, plan, attachedPoliciesDetail)
 	addDiagnostics(
 		&resp.Diagnostics,
 		"error",
@@ -387,7 +402,7 @@ func (r *ramPolicyResource) Update(ctx context.Context, req resource.UpdateReque
 
 	state.UserName = plan.UserName
 	state.AttachedPolicies = plan.AttachedPolicies
-	state.AttachedPoliciesDetail = attachedPolicies
+	state.AttachedPoliciesDetail = attachedPoliciesDetail
 	state.CombinedPolicesDetail = combinedPolicies
 	state.ExcludedPolicesDetail = excludedPolicies
 
@@ -551,10 +566,12 @@ func (r *ramPolicyResource) ImportState(ctx context.Context, req resource.Import
 	}
 }
 
-// ModifyPlan validates that the policies in attached_policies exist on AliCloud
-// during planning and reports missing ones as errors with their count and
-// names, so that referencing a policy that does not exist is caught in
-// terraform plan before it fails during terraform apply. 
+// ModifyPlan validates that the policies newly added to attached_policies
+// exist on AliCloud during planning and reports missing ones as errors with
+// their count and names, so that referencing a policy that does not exist is
+// caught in terraform plan before it fails during terraform apply. The
+// policies already recorded in state are not validated here, they are read
+// by Read() during refresh.
 //
 // Parameters:
 //   - ctx: Context.
@@ -581,22 +598,27 @@ func (r *ramPolicyResource) ModifyPlan(ctx context.Context, req resource.ModifyP
 		return
 	}
 
-	// Skip plans where attached_policies did not change, the policies are
-	// validated again during apply and missing policies (deleted outside of
-	// Terraform) are already reported by Read() during refresh.
+	// Only validate the policies that are newly added to attached_policies,
+	// the policies already recorded in state are read by Read() during
+	// refresh. When nothing is added (e.g. unchanged, removed or reordered
+	// policies), missing policies (deleted outside of Terraform) are
+	// reported by Read() as warnings and by Update() during apply as errors.
+	var statePolicies []string
 	if !req.State.Raw.IsNull() {
 		var stateAttachedPolicies types.List
 		resp.Diagnostics.Append(req.State.GetAttribute(ctx, path.Root("attached_policies"), &stateAttachedPolicies)...)
 		if resp.Diagnostics.HasError() {
 			return
 		}
-		if policyNamesEqual(planAttachedPolicies, stateAttachedPolicies) {
-			return
-		}
+		statePolicies = knownAttachedPolicies(stateAttachedPolicies)
+	}
+	newPolicies := newPolicyNames(planAttachedPolicies, statePolicies)
+	if len(newPolicies) == 0 {
+		return
 	}
 
 	var missingPolicies, invalidPolicies []string
-	for _, policyName := range knownAttachedPolicies(planAttachedPolicies) {
+	for _, policyName := range newPolicies {
 		exists, err := r.policyExists(policyName)
 		if err != nil {
 			invalidPolicies = append(invalidPolicies, fmt.Sprintf("%s: %v", policyName, err))
@@ -651,28 +673,28 @@ func knownAttachedPolicies(attachedPolicies types.List) (policies []string) {
 	return policies
 }
 
-// policyNamesEqual compares the known policy names of two attached policies
-// lists.
+// newPolicyNames returns the known policy names of the plan's attached
+// policies list that are not present in the state's list, i.e. only the
+// newly added policies. The policies already in state are read by Read()
+// during refresh, so only the new ones need plan-time validation.
 //
 // Parameters:
-//   - a: The first attached policies list.
-//   - b: The second attached policies list.
+//   - planAttachedPolicies: The attached policies list from plan.
+//   - statePolicies: The known policy names from state.
 //
 // Returns:
-//   - equal: Whether both lists contain the same known policy names in the
-//     same order.
-func policyNamesEqual(a, b types.List) (equal bool) {
-	aPolicies := knownAttachedPolicies(a)
-	bPolicies := knownAttachedPolicies(b)
-	if len(aPolicies) != len(bPolicies) {
-		return false
+//   - newPolicies: The newly added policy names.
+func newPolicyNames(planAttachedPolicies types.List, statePolicies []string) (newPolicies []string) {
+	stateSet := make(map[string]struct{}, len(statePolicies))
+	for _, policyName := range statePolicies {
+		stateSet[policyName] = struct{}{}
 	}
-	for i := range aPolicies {
-		if aPolicies[i] != bPolicies[i] {
-			return false
+	for _, policyName := range knownAttachedPolicies(planAttachedPolicies) {
+		if _, ok := stateSet[policyName]; !ok {
+			newPolicies = append(newPolicies, policyName)
 		}
 	}
-	return true
+	return newPolicies
 }
 
 // policyExistenceCache caches plan-time policy existence results for the
@@ -758,26 +780,27 @@ func (r *ramPolicyResource) policyExists(policyName string) (exists bool, err er
 	return false, nil
 }
 
-// createPolicy will create the combined policy and return the attached policies
-// details to be saved in state for comparing in Read() function.
+// createPolicy will create the combined policy from the attached policies
+// details that are fetched by the caller.
 //
 // Parameters:
 //   - ctx: Context.
 //   - plan: Terraform plan configurations.
+//   - attachedPoliciesDetail: The attached policies details fetched from
+//     AliCloud by the caller (Create()/Update()), they are reused here to
+//     combine the policy documents so the policies are only fetched once
+//     per apply.
 //
 // Returns:
 //   - combinedPoliciesDetail: The combined policies detail to be recorded in state file.
 //   - excludedPoliciesDetail: The policies that cannot be combined because a single
 //     statement already exceeds the maximum policy document length, they are attached
 //     directly to the user instead and must never be deleted by this resource.
-//   - attachedPoliciesDetail: The attached policies detail to be recorded in state file.
 //   - errList: List of errors, return nil if no errors.
-func (r *ramPolicyResource) createPolicy(ctx context.Context, plan *ramPolicyResourceModel) (combinedPoliciesDetail, excludedPoliciesDetail, attachedPoliciesDetail []*policyDetail, errList []error) {
-	var policies []string
-	plan.AttachedPolicies.ElementsAs(ctx, &policies, false)
-	combinedPolicyDocuments, excludedPoliciesDetail, attachedPoliciesDetail, errList := r.combinePolicyDocument(policies)
+func (r *ramPolicyResource) createPolicy(ctx context.Context, plan *ramPolicyResourceModel, attachedPoliciesDetail []*policyDetail) (combinedPoliciesDetail, excludedPoliciesDetail []*policyDetail, errList []error) {
+	combinedPolicyDocuments, excludedPoliciesDetail, errList := combinePolicyStatements(attachedPoliciesDetail)
 	if errList != nil {
-		return nil, nil, nil, errList
+		return nil, nil, errList
 	}
 
 	for i, policy := range combinedPolicyDocuments {
@@ -815,7 +838,7 @@ func (r *ramPolicyResource) createPolicy(ctx context.Context, plan *ramPolicyRes
 		reconnectBackoff := backoff.NewExponentialBackOff()
 		reconnectBackoff.MaxElapsedTime = 30 * time.Second
 		if err := backoff.Retry(createPolicy, reconnectBackoff); err != nil {
-			return nil, nil, nil, []error{err}
+			return nil, nil, []error{err}
 		}
 
 		if getPolicyResponse != nil {
@@ -836,35 +859,7 @@ func (r *ramPolicyResource) createPolicy(ctx context.Context, plan *ramPolicyRes
 	// "maximum number of attached policies" easily. They are owned by others
 	// (system policies or custom policies managed elsewhere), so this
 	// resource attaches and detaches them but never deletes them.
-	return combinedPoliciesDetail, excludedPoliciesDetail, attachedPoliciesDetail, nil
-}
-
-// combinePolicyDocument combine the policy with custom logic.
-//
-// Parameters:
-//   - attachedPolicies: List of user attached policies to be combined.
-//
-// Returns:
-//   - combinedPolicyDocument: The completed policy document after combining attached policies.
-//   - excludedPolicies: If the target policy exceeds maximum length, then do not combine the policy and return as excludedPolicies.
-//   - attachedPoliciesDetail: The attached policies detail to be recorded in state file.
-//   - errList: List of errors, return nil if no errors.
-func (r *ramPolicyResource) combinePolicyDocument(attachedPolicies []string) (combinedPolicyDocument []string, excludedPolicies []*policyDetail, attachedPoliciesDetail []*policyDetail, errList []error) {
-	attachedPoliciesDetail, notExistErrList, unexpectedErrList := r.fetchPolicies(attachedPolicies, []string{"Custom", "System"})
-
-	errList = append(errList, notExistErrList...)
-	errList = append(errList, unexpectedErrList...)
-
-	if len(errList) != 0 {
-		return nil, nil, nil, errList
-	}
-
-	combinedPolicyDocuments, excludedPolicyDetails, errs := combinePolicyStatements(attachedPoliciesDetail)
-	if errs != nil {
-		return nil, nil, nil, errs
-	}
-
-	return combinedPolicyDocuments, excludedPolicyDetails, attachedPoliciesDetail, nil
+	return combinedPoliciesDetail, excludedPoliciesDetail, nil
 }
 
 // combinePolicyStatements combines the statements of the fetched policies into
@@ -1005,12 +1000,7 @@ func (r *ramPolicyResource) readCombinedPolicy(state *ramPolicyResourceModel) (n
 //   - notExistError: List of allowed not exist errors to be used as warning messages instead, return nil if no errors.
 //   - unexpectedError: List of unexpected errors to be used as normal error messages, return nil if no errors.
 func (r *ramPolicyResource) readAttachedPolicy(state *ramPolicyResourceModel) (notExistErrs, unexpectedErrs []error) {
-	var policiesName []string
-	for _, policyName := range state.AttachedPolicies.Elements() {
-		policiesName = append(policiesName, strings.Trim(policyName.String(), "\""))
-	}
-
-	policyDetails, notExistErrs, unexpectedErrs := r.fetchPolicies(policiesName, []string{"Custom", "System"})
+	policyDetails, notExistErrs, unexpectedErrs := r.fetchPolicies(knownAttachedPolicies(state.AttachedPolicies), []string{"Custom", "System"})
 	if len(unexpectedErrs) > 0 {
 		return nil, unexpectedErrs
 	}
