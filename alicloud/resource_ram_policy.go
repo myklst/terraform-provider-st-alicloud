@@ -454,53 +454,76 @@ func (r *ramPolicyResource) Delete(ctx context.Context, req resource.DeleteReque
 
 func (r *ramPolicyResource) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {
 	policyDetailsState := []*policyDetail{}
-	getPolicyResponse := &alicloudRamClient.GetPolicyResponse{}
 	policyNames := strings.Split(req.ID, ",")
 	var username string
 
-	var err error
 	for _, policyName := range policyNames {
+		policyName = strings.ReplaceAll(policyName, " ", "")
+
 		getPolicy := func() error {
 			runtime := &util.RuntimeOptions{}
-			policyName = strings.ReplaceAll(policyName, " ", "")
 
-			// Retrieves the policy document for the policy
-			getPolicyRequest := &alicloudRamClient.GetPolicyRequest{
-				PolicyName: tea.String(policyName),
-				PolicyType: tea.String("Custom"),
+			// Retrieves the policy document for the policy, the policy can be
+			// either a Custom or a System policy.
+			var getPolicyResponse *alicloudRamClient.GetPolicyResponse
+			var policyType string
+			for _, policyType = range []string{"Custom", "System"} {
+				getPolicyRequest := &alicloudRamClient.GetPolicyRequest{
+					PolicyName: tea.String(policyName),
+					PolicyType: tea.String(policyType),
+				}
+				var err error
+				getPolicyResponse, err = r.client.GetPolicyWithOptions(getPolicyRequest, runtime)
+				if err == nil {
+					break
+				}
+				getPolicyResponse = nil
+				if sdkErr, ok := err.(*tea.SDKError); ok && tea.StringValue(sdkErr.Code) == "EntityNotExist.Policy" {
+					continue
+				}
+				return handleAPIError(err)
 			}
-			getPolicyResponse, err = r.client.GetPolicyWithOptions(getPolicyRequest, runtime)
-			if err != nil {
-				handleAPIError(err)
+			if getPolicyResponse == nil || getPolicyResponse.Body == nil || getPolicyResponse.Body.Policy == nil {
+				return backoff.Permanent(fmt.Errorf(
+					"policy %s does not exist on AliCloud as either a Custom or System policy", policyName,
+				))
 			}
 
 			// Retrieves the name of the user attached to the policy.
 			listEntitiesForPolicy := &alicloudRamClient.ListEntitiesForPolicyRequest{
 				PolicyName: tea.String(policyName),
-				PolicyType: tea.String("Custom"),
+				PolicyType: tea.String(policyType),
 			}
 			getPolicyEntities, err := r.client.ListEntitiesForPolicyWithOptions(listEntitiesForPolicy, runtime)
 			if err != nil {
-				handleAPIError(err)
+				return handleAPIError(err)
 			}
 
-			if getPolicyResponse.Body.Policy != nil {
+			if getPolicyResponse.Body.Policy.PolicyName != nil &&
+				getPolicyResponse.Body.DefaultPolicyVersion != nil &&
+				getPolicyResponse.Body.DefaultPolicyVersion.PolicyDocument != nil {
 				policyDetail := policyDetail{
 					PolicyName:     types.StringValue(*getPolicyResponse.Body.Policy.PolicyName),
 					PolicyDocument: types.StringValue(*getPolicyResponse.Body.DefaultPolicyVersion.PolicyDocument),
 				}
 				policyDetailsState = append(policyDetailsState, &policyDetail)
 			}
-			if getPolicyEntities.Body.Users != nil {
+			if getPolicyEntities != nil && getPolicyEntities.Body != nil && getPolicyEntities.Body.Users != nil {
 				for _, user := range getPolicyEntities.Body.Users.User {
-					username = *user.UserName
+					if user != nil && user.UserName != nil {
+						username = *user.UserName
+					}
 				}
 			}
 			return nil
 		}
 		reconnectBackoff := backoff.NewExponentialBackOff()
 		reconnectBackoff.MaxElapsedTime = 30 * time.Second
-		if err = backoff.Retry(getPolicy, reconnectBackoff); err != nil {
+		if err := backoff.Retry(getPolicy, reconnectBackoff); err != nil {
+			resp.Diagnostics.AddError(
+				"[API ERROR] Failed to Import RAM Policy",
+				fmt.Sprintf("Failed to import policy %s: %v", policyName, err),
+			)
 			return
 		}
 	}
