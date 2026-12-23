@@ -178,7 +178,7 @@ func (r *ramPolicyResource) Create(ctx context.Context, req resource.CreateReque
 		return
 	}
 
-	combinedPolicies, excludedPolicies, errors := r.createPolicy(ctx, plan, attachedPoliciesDetail)
+	combinedPolicies, excludedPolicies, errors := r.createPolicy(plan, attachedPoliciesDetail)
 	addDiagnostics(
 		&resp.Diagnostics,
 		"error",
@@ -203,26 +203,6 @@ func (r *ramPolicyResource) Create(ctx context.Context, req resource.CreateReque
 		"error",
 		"[API ERROR] Failed to Attach Policy to User.",
 		[]error{err},
-		"",
-	)
-	if resp.Diagnostics.HasError() {
-		return
-	}
-
-	// Create policy are not expected to have not found warning.
-	readCombinedPolicyNotExistErr, readCombinedPolicyErr := r.readCombinedPolicy(state)
-	addDiagnostics(
-		&resp.Diagnostics,
-		"error",
-		fmt.Sprintf("[API ERROR] Failed to Read Combined Policies for %v: Policy Not Found!", state.UserName),
-		readCombinedPolicyNotExistErr,
-		"",
-	)
-	addDiagnostics(
-		&resp.Diagnostics,
-		"error",
-		fmt.Sprintf("[API ERROR] Failed to Read Combined Policies for %v: Unexpected Error!", state.UserName),
-		readCombinedPolicyErr,
 		"",
 	)
 	if resp.Diagnostics.HasError() {
@@ -388,7 +368,7 @@ func (r *ramPolicyResource) Update(ctx context.Context, req resource.UpdateReque
 		return
 	}
 
-	combinedPolicies, excludedPolicies, errors := r.createPolicy(ctx, plan, attachedPoliciesDetail)
+	combinedPolicies, excludedPolicies, errors := r.createPolicy(plan, attachedPoliciesDetail)
 	addDiagnostics(
 		&resp.Diagnostics,
 		"error",
@@ -412,26 +392,6 @@ func (r *ramPolicyResource) Update(ctx context.Context, req resource.UpdateReque
 		"error",
 		"[API ERROR] Failed to Attach Policy to User.",
 		[]error{err},
-		"",
-	)
-	if resp.Diagnostics.HasError() {
-		return
-	}
-
-	// Create policy are not expected to have not found warning.
-	readCombinedPolicyNotExistErr, readCombinedPolicyErr := r.readCombinedPolicy(state)
-	addDiagnostics(
-		&resp.Diagnostics,
-		"error",
-		fmt.Sprintf("[API ERROR] Failed to Read Combined Policies for %v: Policy Not Found!", state.UserName),
-		readCombinedPolicyNotExistErr,
-		"",
-	)
-	addDiagnostics(
-		&resp.Diagnostics,
-		"error",
-		fmt.Sprintf("[API ERROR] Failed to Read Combined Policies for %v: Unexpected Error!", state.UserName),
-		readCombinedPolicyErr,
 		"",
 	)
 	if resp.Diagnostics.HasError() {
@@ -784,7 +744,6 @@ func (r *ramPolicyResource) policyExists(policyName string) (exists bool, err er
 // details that are fetched by the caller.
 //
 // Parameters:
-//   - ctx: Context.
 //   - plan: Terraform plan configurations.
 //   - attachedPoliciesDetail: The attached policies details fetched from
 //     AliCloud by the caller (Create()/Update()), they are reused here to
@@ -797,7 +756,7 @@ func (r *ramPolicyResource) policyExists(policyName string) (exists bool, err er
 //     statement already exceeds the maximum policy document length, they are attached
 //     directly to the user instead and must never be deleted by this resource.
 //   - errList: List of errors, return nil if no errors.
-func (r *ramPolicyResource) createPolicy(ctx context.Context, plan *ramPolicyResourceModel, attachedPoliciesDetail []*policyDetail) (combinedPoliciesDetail, excludedPoliciesDetail []*policyDetail, errList []error) {
+func (r *ramPolicyResource) createPolicy(plan *ramPolicyResourceModel, attachedPoliciesDetail []*policyDetail) (combinedPoliciesDetail, excludedPoliciesDetail []*policyDetail, errList []error) {
 	combinedPolicyDocuments, excludedPoliciesDetail, errList := combinePolicyStatements(attachedPoliciesDetail)
 	if errList != nil {
 		return nil, nil, errList
@@ -1029,7 +988,7 @@ func (r *ramPolicyResource) readAttachedPolicy(state *ramPolicyResourceModel) (n
 //   - unexpectedError: List of unexpected errors to be used as normal error messages, return empty list if no errors.
 func (r *ramPolicyResource) fetchPolicies(policiesName []string, policyTypes []string) (policiesDetail []*policyDetail, notExistError, unexpectedError []error) {
 	for _, attachedPolicy := range policiesName {
-		getPolicyResponse := &alicloudRamClient.GetPolicyResponse{}
+		var getPolicyResponse *alicloudRamClient.GetPolicyResponse
 		var err error
 
 		getPolicy := func() error {
@@ -1134,10 +1093,13 @@ func (r *ramPolicyResource) removePolicy(state *ramPolicyResourceModel) diag.Dia
 				PolicyName: tea.String(combinedPolicy.PolicyName.ValueString()),
 			}
 			if _, err := r.client.DetachPolicyFromUserWithOptions(detachPolicyFromUserRequest, runtime); err != nil {
-				// Ignore error where the policy is not attached
-				// to the user as it is intented to detach the
-				// policy from user.
-				if tea.StringValue(err.(*tea.SDKError).Code) != "EntityNotExist.User.Policy" {
+				detachErrCode := tea.StringValue(err.(*tea.SDKError).Code)
+				// Ignore the error where the policy is not attached to the
+				// user as it is intended to detach the policy from user, and
+				// the error where the user no longer exists (deleted outside
+				// of Terraform) as its attachments are gone as well, there is
+				// nothing to detach in both cases.
+				if detachErrCode != "EntityNotExist.User.Policy" && detachErrCode != "EntityNotExist.User" {
 					return handleAPIError(err)
 				}
 			}
@@ -1176,13 +1138,20 @@ func (r *ramPolicyResource) removePolicy(state *ramPolicyResourceModel) diag.Dia
 					UserName:   tea.String(state.UserName.ValueString()),
 				}
 				if _, err := r.client.DetachPolicyFromUserWithOptions(detachPolicyFromUserRequest, runtime); err != nil {
-					if tea.StringValue(err.(*tea.SDKError).Code) == "EntityNotExist.Policy" {
+					detachErrCode := tea.StringValue(err.(*tea.SDKError).Code)
+					if detachErrCode == "EntityNotExist.Policy" {
 						// The policy does not exist with this type, continue
 						// to next policy type.
 						continue
 					}
-					if tea.StringValue(err.(*tea.SDKError).Code) == "EntityNotExist.User.Policy" {
+					if detachErrCode == "EntityNotExist.User.Policy" {
 						// The policy is not attached to the user, nothing to detach.
+						return nil
+					}
+					if detachErrCode == "EntityNotExist.User" {
+						// The user no longer exists (deleted outside of
+						// Terraform), its attachments are gone as well,
+						// nothing to detach.
 						return nil
 					}
 					return handleAPIError(err)
