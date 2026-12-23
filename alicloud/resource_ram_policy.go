@@ -919,7 +919,8 @@ func combinePolicyStatements(attachedPoliciesDetail []*policyDetail) (combinedPo
 	return combinedPolicyDocument, excludedPolicies, nil
 }
 
-// readCombinedPolicy will read the combined policy details.
+// readCombinedPolicy fetches the current documents of the combined policies
+// recorded in the state and writes them back into the state. 
 //
 // Parameters:
 //   - state: The state configurations, it will directly update the value of the struct since it is a pointer.
@@ -950,7 +951,8 @@ func (r *ramPolicyResource) readCombinedPolicy(state *ramPolicyResourceModel) (n
 	return notExistErrs, nil
 }
 
-// readAttachedPolicy will read the attached policy details.
+// readAttachedPolicy fetches the current documents of the attached policies
+// recorded in the state and writes them back into the state.
 //
 // Parameters:
 //   - state: The state configurations, it will directly update the value of the struct since it is a pointer.
@@ -964,9 +966,9 @@ func (r *ramPolicyResource) readAttachedPolicy(state *ramPolicyResourceModel) (n
 		return nil, unexpectedErrs
 	}
 
-	// If the combined policies not found from AliCloud, that it might be deleted
-	// from outside Terraform. Set the state to Unknown to trigger state changes
-	// and Update() function.
+	// If any attached policy is not found from AliCloud, it might be deleted
+	// from outside Terraform. Set the attached policies in the state to null
+	// to trigger state changes and the Update() function.
 	if len(notExistErrs) > 0 {
 		// This is to ensure Update() is called.
 		state.AttachedPolicies = types.ListNull(types.StringType)
@@ -976,11 +978,13 @@ func (r *ramPolicyResource) readAttachedPolicy(state *ramPolicyResourceModel) (n
 	return notExistErrs, nil
 }
 
-// fetchPolicies retrieve policy document through AliCloud SDK with backoff retry.
+// fetchPolicies is for every given policy name it retrieves the default policy version
+// document through the AliCloud SDK with backoff retry, trying the policy
+// types in order until the policy is found.
 //
 // Parameters:
 //   - policiesName: List of RAM policies name.
-//   - policyTypes: List of RAM policy types to retrieve.
+//   - policyTypes: List of RAM policy types to retrieve, tried in order.
 //
 // Returns:
 //   - policiesDetail: List of retrieved policies detail.
