@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/cenkalti/backoff/v4"
@@ -31,6 +32,7 @@ var (
 	_ resource.Resource                = &ramPolicyResource{}
 	_ resource.ResourceWithConfigure   = &ramPolicyResource{}
 	_ resource.ResourceWithImportState = &ramPolicyResource{}
+	_ resource.ResourceWithModifyPlan  = &ramPolicyResource{}
 )
 
 func NewRamPolicyResource() resource.Resource {
@@ -46,6 +48,7 @@ type ramPolicyResourceModel struct {
 	AttachedPolicies       types.List      `tfsdk:"attached_policies"`
 	AttachedPoliciesDetail []*policyDetail `tfsdk:"attached_policies_detail"`
 	CombinedPolicesDetail  []*policyDetail `tfsdk:"combined_policies_detail"`
+	ExcludedPolicesDetail  []*policyDetail `tfsdk:"excluded_policies_detail"`
 	Policies               []*policyDetail `tfsdk:"policies"` // TODO: Remove in next version when 'Policies' is moved to CombinedPoliciesDetail.
 }
 
@@ -107,6 +110,24 @@ func (r *ramPolicyResource) Schema(_ context.Context, _ resource.SchemaRequest, 
 					},
 				},
 			},
+			"excluded_policies_detail": schema.ListNestedAttribute{
+				Description: "A list of policies that cannot be combined because a single " +
+					"statement already exceeds the maximum policy document length, they are " +
+					"attached directly to the user instead.",
+				Computed: true,
+				NestedObject: schema.NestedAttributeObject{
+					Attributes: map[string]schema.Attribute{
+						"policy_name": schema.StringAttribute{
+							Description: "The policy name.",
+							Computed:    true,
+						},
+						"policy_document": schema.StringAttribute{
+							Description: "The policy document of the RAM policy.",
+							Computed:    true,
+						},
+					},
+				},
+			},
 			// NOTE: Avoid using 'policies' in new implementations; use 'CombinedPolicies' instead.
 			// TODO: Remove in next version when 'Policies' is moved to CombinedPoliciesDetail.
 			"policies": schema.ListNestedAttribute{
@@ -144,7 +165,20 @@ func (r *ramPolicyResource) Create(ctx context.Context, req resource.CreateReque
 		return
 	}
 
-	combinedPolicies, attachedPolicies, errors := r.createPolicy(ctx, plan)
+	attachedPoliciesDetail, fetchNotExistErrs, fetchUnexpectedErrs := r.fetchPolicies(knownAttachedPolicies(plan.AttachedPolicies), []string{"Custom", "System"})
+	fetchErrs := append(fetchNotExistErrs, fetchUnexpectedErrs...)
+	addDiagnostics(
+		&resp.Diagnostics,
+		"error",
+		"[API ERROR] Failed to Create the Policy.",
+		fetchErrs,
+		"",
+	)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+
+	combinedPolicies, excludedPolicies, errors := r.createPolicy(plan, attachedPoliciesDetail)
 	addDiagnostics(
 		&resp.Diagnostics,
 		"error",
@@ -159,8 +193,9 @@ func (r *ramPolicyResource) Create(ctx context.Context, req resource.CreateReque
 	state := &ramPolicyResourceModel{}
 	state.UserName = plan.UserName
 	state.AttachedPolicies = plan.AttachedPolicies
-	state.AttachedPoliciesDetail = attachedPolicies
+	state.AttachedPoliciesDetail = attachedPoliciesDetail
 	state.CombinedPolicesDetail = combinedPolicies
+	state.ExcludedPolicesDetail = excludedPolicies
 
 	err := r.attachPolicyToUser(state)
 	addDiagnostics(
@@ -168,26 +203,6 @@ func (r *ramPolicyResource) Create(ctx context.Context, req resource.CreateReque
 		"error",
 		"[API ERROR] Failed to Attach Policy to User.",
 		[]error{err},
-		"",
-	)
-	if resp.Diagnostics.HasError() {
-		return
-	}
-
-	// Create policy are not expected to have not found warning.
-	readCombinedPolicyNotExistErr, readCombinedPolicyErr := r.readCombinedPolicy(state)
-	addDiagnostics(
-		&resp.Diagnostics,
-		"error",
-		fmt.Sprintf("[API ERROR] Failed to Read Combined Policies for %v: Policy Not Found!", state.UserName),
-		readCombinedPolicyNotExistErr,
-		"",
-	)
-	addDiagnostics(
-		&resp.Diagnostics,
-		"error",
-		fmt.Sprintf("[API ERROR] Failed to Read Combined Policies for %v: Unexpected Error!", state.UserName),
-		readCombinedPolicyErr,
 		"",
 	)
 	if resp.Diagnostics.HasError() {
@@ -317,9 +332,11 @@ func (r *ramPolicyResource) Update(ctx context.Context, req resource.UpdateReque
 		state.Policies = nil
 	}
 
-	// Make sure each of the attached policies are exist before removing the combined
-	// policies.
-	readAttachedPolicyNotExistErr, readAttachedPolicyErr := r.readAttachedPolicy(plan)
+	// Make sure each of the attached policies are exist before removing the
+	// combined policies. The fetched details are reused by createPolicy() to
+	// combine the policy documents, so the attached policies are only
+	// fetched from AliCloud once per update.
+	attachedPoliciesDetail, readAttachedPolicyNotExistErr, readAttachedPolicyErr := r.fetchPolicies(knownAttachedPolicies(plan.AttachedPolicies), []string{"Custom", "System"})
 	addDiagnostics(
 		&resp.Diagnostics,
 		"error",
@@ -351,7 +368,7 @@ func (r *ramPolicyResource) Update(ctx context.Context, req resource.UpdateReque
 		return
 	}
 
-	combinedPolicies, attachedPolicies, errors := r.createPolicy(ctx, plan)
+	combinedPolicies, excludedPolicies, errors := r.createPolicy(plan, attachedPoliciesDetail)
 	addDiagnostics(
 		&resp.Diagnostics,
 		"error",
@@ -365,8 +382,9 @@ func (r *ramPolicyResource) Update(ctx context.Context, req resource.UpdateReque
 
 	state.UserName = plan.UserName
 	state.AttachedPolicies = plan.AttachedPolicies
-	state.AttachedPoliciesDetail = attachedPolicies
+	state.AttachedPoliciesDetail = attachedPoliciesDetail
 	state.CombinedPolicesDetail = combinedPolicies
+	state.ExcludedPolicesDetail = excludedPolicies
 
 	err := r.attachPolicyToUser(state)
 	addDiagnostics(
@@ -374,26 +392,6 @@ func (r *ramPolicyResource) Update(ctx context.Context, req resource.UpdateReque
 		"error",
 		"[API ERROR] Failed to Attach Policy to User.",
 		[]error{err},
-		"",
-	)
-	if resp.Diagnostics.HasError() {
-		return
-	}
-
-	// Create policy are not expected to have not found warning.
-	readCombinedPolicyNotExistErr, readCombinedPolicyErr := r.readCombinedPolicy(state)
-	addDiagnostics(
-		&resp.Diagnostics,
-		"error",
-		fmt.Sprintf("[API ERROR] Failed to Read Combined Policies for %v: Policy Not Found!", state.UserName),
-		readCombinedPolicyNotExistErr,
-		"",
-	)
-	addDiagnostics(
-		&resp.Diagnostics,
-		"error",
-		fmt.Sprintf("[API ERROR] Failed to Read Combined Policies for %v: Unexpected Error!", state.UserName),
-		readCombinedPolicyErr,
 		"",
 	)
 	if resp.Diagnostics.HasError() {
@@ -431,53 +429,76 @@ func (r *ramPolicyResource) Delete(ctx context.Context, req resource.DeleteReque
 
 func (r *ramPolicyResource) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {
 	policyDetailsState := []*policyDetail{}
-	getPolicyResponse := &alicloudRamClient.GetPolicyResponse{}
 	policyNames := strings.Split(req.ID, ",")
 	var username string
 
-	var err error
 	for _, policyName := range policyNames {
+		policyName = strings.ReplaceAll(policyName, " ", "")
+
 		getPolicy := func() error {
 			runtime := &util.RuntimeOptions{}
-			policyName = strings.ReplaceAll(policyName, " ", "")
 
-			// Retrieves the policy document for the policy
-			getPolicyRequest := &alicloudRamClient.GetPolicyRequest{
-				PolicyName: tea.String(policyName),
-				PolicyType: tea.String("Custom"),
+			// Retrieves the policy document for the policy, the policy can be
+			// either a Custom or a System policy.
+			var getPolicyResponse *alicloudRamClient.GetPolicyResponse
+			var policyType string
+			for _, policyType = range []string{"Custom", "System"} {
+				getPolicyRequest := &alicloudRamClient.GetPolicyRequest{
+					PolicyName: tea.String(policyName),
+					PolicyType: tea.String(policyType),
+				}
+				var err error
+				getPolicyResponse, err = r.client.GetPolicyWithOptions(getPolicyRequest, runtime)
+				if err == nil {
+					break
+				}
+				getPolicyResponse = nil
+				if sdkErr, ok := err.(*tea.SDKError); ok && tea.StringValue(sdkErr.Code) == "EntityNotExist.Policy" {
+					continue
+				}
+				return handleAPIError(err)
 			}
-			getPolicyResponse, err = r.client.GetPolicyWithOptions(getPolicyRequest, runtime)
-			if err != nil {
-				handleAPIError(err)
+			if getPolicyResponse == nil || getPolicyResponse.Body == nil || getPolicyResponse.Body.Policy == nil {
+				return backoff.Permanent(fmt.Errorf(
+					"policy %s does not exist on AliCloud as either a Custom or System policy", policyName,
+				))
 			}
 
 			// Retrieves the name of the user attached to the policy.
 			listEntitiesForPolicy := &alicloudRamClient.ListEntitiesForPolicyRequest{
 				PolicyName: tea.String(policyName),
-				PolicyType: tea.String("Custom"),
+				PolicyType: tea.String(policyType),
 			}
 			getPolicyEntities, err := r.client.ListEntitiesForPolicyWithOptions(listEntitiesForPolicy, runtime)
 			if err != nil {
-				handleAPIError(err)
+				return handleAPIError(err)
 			}
 
-			if getPolicyResponse.Body.Policy != nil {
+			if getPolicyResponse.Body.Policy.PolicyName != nil &&
+				getPolicyResponse.Body.DefaultPolicyVersion != nil &&
+				getPolicyResponse.Body.DefaultPolicyVersion.PolicyDocument != nil {
 				policyDetail := policyDetail{
 					PolicyName:     types.StringValue(*getPolicyResponse.Body.Policy.PolicyName),
 					PolicyDocument: types.StringValue(*getPolicyResponse.Body.DefaultPolicyVersion.PolicyDocument),
 				}
 				policyDetailsState = append(policyDetailsState, &policyDetail)
 			}
-			if getPolicyEntities.Body.Users != nil {
+			if getPolicyEntities != nil && getPolicyEntities.Body != nil && getPolicyEntities.Body.Users != nil {
 				for _, user := range getPolicyEntities.Body.Users.User {
-					username = *user.UserName
+					if user != nil && user.UserName != nil {
+						username = *user.UserName
+					}
 				}
 			}
 			return nil
 		}
 		reconnectBackoff := backoff.NewExponentialBackOff()
 		reconnectBackoff.MaxElapsedTime = 30 * time.Second
-		if err = backoff.Retry(getPolicy, reconnectBackoff); err != nil {
+		if err := backoff.Retry(getPolicy, reconnectBackoff); err != nil {
+			resp.Diagnostics.AddError(
+				"[API ERROR] Failed to Import RAM Policy",
+				fmt.Sprintf("Failed to import policy %s: %v", policyName, err),
+			)
 			return
 		}
 	}
@@ -505,21 +526,238 @@ func (r *ramPolicyResource) ImportState(ctx context.Context, req resource.Import
 	}
 }
 
-// createPolicy will create the combined policy and return the attached policies
-// details to be saved in state for comparing in Read() function.
+// ModifyPlan validates that the policies newly added to attached_policies
+// exist on AliCloud during planning and reports missing ones as errors with
+// their count and names, so that referencing a policy that does not exist is
+// caught in terraform plan before it fails during terraform apply. The
+// policies already recorded in state are not validated here, they are read
+// by Read() during refresh.
 //
 // Parameters:
 //   - ctx: Context.
+//   - req: The modify plan request.
+//   - resp: The modify plan response.
+func (r *ramPolicyResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
+	// Skip validation if the provider is not configured, e.g. terraform validate.
+	if r.client == nil {
+		return
+	}
+
+	// Skip destroy plans, destroy must not be blocked by validation.
+	if req.Plan.Raw.IsNull() {
+		return
+	}
+
+	// Only read the attached_policies attribute instead of the whole resource
+	// model. The computed attributes (e.g. attached_policies_detail) are still
+	// unknown during planning and cannot be decoded into the concrete
+	// policyDetail struct slices of the resource model.
+	var planAttachedPolicies types.List
+	resp.Diagnostics.Append(req.Plan.GetAttribute(ctx, path.Root("attached_policies"), &planAttachedPolicies)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+
+	// Only validate the policies that are newly added to attached_policies,
+	// the policies already recorded in state are read by Read() during
+	// refresh. When nothing is added (e.g. unchanged, removed or reordered
+	// policies), missing policies (deleted outside of Terraform) are
+	// reported by Read() as warnings and by Update() during apply as errors.
+	var statePolicies []string
+	if !req.State.Raw.IsNull() {
+		var stateAttachedPolicies types.List
+		resp.Diagnostics.Append(req.State.GetAttribute(ctx, path.Root("attached_policies"), &stateAttachedPolicies)...)
+		if resp.Diagnostics.HasError() {
+			return
+		}
+		statePolicies = knownAttachedPolicies(stateAttachedPolicies)
+	}
+	newPolicies := newPolicyNames(planAttachedPolicies, statePolicies)
+	if len(newPolicies) == 0 {
+		return
+	}
+
+	var missingPolicies, invalidPolicies []string
+	for _, policyName := range newPolicies {
+		exists, err := r.policyExists(policyName)
+		if err != nil {
+			invalidPolicies = append(invalidPolicies, fmt.Sprintf("%s: %v", policyName, err))
+			continue
+		}
+		if !exists {
+			missingPolicies = append(missingPolicies, policyName)
+		}
+	}
+
+	if len(missingPolicies) > 0 {
+		resp.Diagnostics.AddError(
+			"[PLAN ERROR] Attached Policies Not Found",
+			fmt.Sprintf(
+				"%d attached policies do not exist on AliCloud: [%s]. "+
+					"Please check the policy names in attached_policies. "+
+					"If these policies are created by other resources in the same apply, "+
+					"apply those resources first and then run the plan again.",
+				len(missingPolicies), strings.Join(missingPolicies, ", "),
+			),
+		)
+	}
+	if len(invalidPolicies) > 0 {
+		resp.Diagnostics.AddWarning(
+			"[PLAN WARNING] Failed to Validate Attached Policies",
+			strings.Join(invalidPolicies, "\n")+"\nThe policies will be validated again during apply.",
+		)
+	}
+}
+
+// knownAttachedPolicies extracts the policy names that are already known
+// during planning, unknown values (e.g. references to resources that are
+// created in the same apply) are skipped.
+//
+// Parameters:
+//   - attachedPolicies: The attached policies list from plan or state.
+//
+// Returns:
+//   - policies: List of the known policy names.
+func knownAttachedPolicies(attachedPolicies types.List) (policies []string) {
+	if attachedPolicies.IsNull() || attachedPolicies.IsUnknown() {
+		return nil
+	}
+	policies = make([]string, 0, len(attachedPolicies.Elements()))
+	for _, element := range attachedPolicies.Elements() {
+		policy, ok := element.(types.String)
+		if !ok || policy.IsNull() || policy.IsUnknown() {
+			continue
+		}
+		policies = append(policies, strings.Trim(policy.ValueString(), "\""))
+	}
+	return policies
+}
+
+// newPolicyNames returns the known policy names of the plan's attached
+// policies list that are not present in the state's list, i.e. only the
+// newly added policies. The policies already in state are read by Read()
+// during refresh, so only the new ones need plan-time validation.
+//
+// Parameters:
+//   - planAttachedPolicies: The attached policies list from plan.
+//   - statePolicies: The known policy names from state.
+//
+// Returns:
+//   - newPolicies: The newly added policy names.
+func newPolicyNames(planAttachedPolicies types.List, statePolicies []string) (newPolicies []string) {
+	stateSet := make(map[string]struct{}, len(statePolicies))
+	for _, policyName := range statePolicies {
+		stateSet[policyName] = struct{}{}
+	}
+	for _, policyName := range knownAttachedPolicies(planAttachedPolicies) {
+		if _, ok := stateSet[policyName]; !ok {
+			newPolicies = append(newPolicies, policyName)
+		}
+	}
+	return newPolicies
+}
+
+// policyExistenceCache caches plan-time policy existence results for the
+// lifetime of the provider process (a single terraform command), so the
+// same policy name is only checked once even when many resources reference
+// it in the same plan. Only definitive results are cached, unexpected API
+// errors are not. Resource instances are created fresh for every RPC by
+// the framework, so the cache must live outside the resource instance.
+type policyExistenceCache struct {
+	mu       sync.Mutex
+	policies map[string]bool
+}
+
+// policyExistenceCaches holds one policyExistenceCache per RAM client, the
+// client is shared between all resources of one provider configuration, so
+// each configuration (e.g. different accounts) has an isolated cache.
+var policyExistenceCaches sync.Map
+
+// get returns the cached existence result for the policy.
+//
+// Parameters:
+//   - policyName: The name of the policy.
+//
+// Returns:
+//   - exists: The cached existence result.
+//   - cached: Whether a result is cached.
+func (c *policyExistenceCache) get(policyName string) (exists, cached bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	exists, cached = c.policies[policyName]
+	return
+}
+
+// set stores a definitive existence result for the policy.
+//
+// Parameters:
+//   - policyName: The name of the policy.
+//   - exists: Whether the policy exists.
+func (c *policyExistenceCache) set(policyName string, exists bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.policies == nil {
+		c.policies = make(map[string]bool)
+	}
+	c.policies[policyName] = exists
+}
+
+// policyExists checks whether the policy exists on AliCloud as either a
+// Custom or System policy. The result is cached for the lifetime of the
+// provider process, unexpected API errors are not cached.
+//
+// Parameters:
+//   - policyName: The name of the policy.
+//
+// Returns:
+//   - exists: Whether the policy exists.
+//   - err: Error.
+func (r *ramPolicyResource) policyExists(policyName string) (exists bool, err error) {
+	policyName = strings.Trim(policyName, "\"")
+
+	cache, _ := policyExistenceCaches.LoadOrStore(r.client, &policyExistenceCache{})
+	policyCache := cache.(*policyExistenceCache)
+	if cached, ok := policyCache.get(policyName); ok {
+		return cached, nil
+	}
+
+	runtime := &util.RuntimeOptions{}
+	for _, policyType := range []string{"Custom", "System"} {
+		_, err = r.client.GetPolicyWithOptions(&alicloudRamClient.GetPolicyRequest{
+			PolicyName: tea.String(policyName),
+			PolicyType: tea.String(policyType),
+		}, runtime)
+		if err == nil {
+			policyCache.set(policyName, true)
+			return true, nil
+		}
+		if tea.StringValue(err.(*tea.SDKError).Code) == "EntityNotExist.Policy" {
+			continue
+		}
+		return false, err
+	}
+	policyCache.set(policyName, false)
+	return false, nil
+}
+
+// createPolicy will create the combined policy from the attached policies
+// details that are fetched by the caller.
+//
+// Parameters:
 //   - plan: Terraform plan configurations.
+//   - attachedPoliciesDetail: The attached policies details fetched from
+//     AliCloud by the caller (Create()/Update()), they are reused here to
+//     combine the policy documents so the policies are only fetched once
+//     per apply.
 //
 // Returns:
 //   - combinedPoliciesDetail: The combined policies detail to be recorded in state file.
-//   - attachedPoliciesDetail: The attached policies detail to be recorded in state file.
+//   - excludedPoliciesDetail: The policies that cannot be combined because a single
+//     statement already exceeds the maximum policy document length, they are attached
+//     directly to the user instead and must never be deleted by this resource.
 //   - errList: List of errors, return nil if no errors.
-func (r *ramPolicyResource) createPolicy(ctx context.Context, plan *ramPolicyResourceModel) (combinedPoliciesDetail []*policyDetail, attachedPoliciesDetail []*policyDetail, errList []error) {
-	var policies []string
-	plan.AttachedPolicies.ElementsAs(ctx, &policies, false)
-	combinedPolicyDocuments, excludedPolicies, attachedPoliciesDetail, errList := r.combinePolicyDocument(policies)
+func (r *ramPolicyResource) createPolicy(plan *ramPolicyResourceModel, attachedPoliciesDetail []*policyDetail) (combinedPoliciesDetail, excludedPoliciesDetail []*policyDetail, errList []error) {
+	combinedPolicyDocuments, excludedPoliciesDetail, errList := combinePolicyStatements(attachedPoliciesDetail)
 	if errList != nil {
 		return nil, nil, errList
 	}
@@ -575,34 +813,26 @@ func (r *ramPolicyResource) createPolicy(ctx context.Context, plan *ramPolicyRes
 		}
 	}
 
-	// These policies will be attached directly to the user since splitting the
-	// policy "statement" will be hitting the limitation of "maximum number of
-	// attached policies" easily.
-	combinedPoliciesDetail = append(combinedPoliciesDetail, excludedPolicies...)
-	return combinedPoliciesDetail, attachedPoliciesDetail, nil
+	// The excluded policies will be attached directly to the user since
+	// splitting the policy "statement" will be hitting the limitation of
+	// "maximum number of attached policies" easily. They are owned by others
+	// (system policies or custom policies managed elsewhere), so this
+	// resource attaches and detaches them but never deletes them.
+	return combinedPoliciesDetail, excludedPoliciesDetail, nil
 }
 
-// combinePolicyDocument combine the policy with custom logic.
+// combinePolicyStatements combines the statements of the fetched policies into
+// as few policy documents as possible without exceeding the maximum policy
+// document length.
 //
 // Parameters:
-//   - attachedPolicies: List of user attached policies to be combined.
+//   - attachedPoliciesDetail: List of fetched policies detail to be combined.
 //
 // Returns:
-//   - combinedPolicyDocument: The completed policy document after combining attached policies.
-//   - excludedPolicies: If the target policy exceeds maximum length, then do not combine the policy and return as excludedPolicies.
-//   - attachedPoliciesDetail: The attached policies detail to be recorded in state file.
+//   - combinedPolicyDocument: The completed policy documents after combining the policies.
+//   - excludedPolicies: The policies that cannot be combined, they are attached to the user directly instead.
 //   - errList: List of errors, return nil if no errors.
-func (r *ramPolicyResource) combinePolicyDocument(attachedPolicies []string) (combinedPolicyDocument []string, excludedPolicies []*policyDetail, attachedPoliciesDetail []*policyDetail, errList []error) {
-	attachedPoliciesDetail, notExistErrList, unexpectedErrList := r.fetchPolicies(attachedPolicies, []string{"Custom", "System"})
-
-	errList = append(errList, notExistErrList...)
-	errList = append(errList, unexpectedErrList...)
-
-	if len(errList) != 0 {
-		return nil, nil, nil, errList
-	}
-
-	currentLength := 0
+func combinePolicyStatements(attachedPoliciesDetail []*policyDetail) (combinedPolicyDocument []string, excludedPolicies []*policyDetail, errList []error) {
 	currentPolicyStatement := ""
 	appendedPolicyStatement := make([]string, 0)
 
@@ -622,34 +852,63 @@ func (r *ramPolicyResource) combinePolicyDocument(attachedPolicies []string) (co
 		var data map[string]interface{}
 		if err := json.Unmarshal([]byte(tempPolicyDocument), &data); err != nil {
 			errList = append(errList, err)
-			return nil, nil, nil, errList
+			return nil, nil, errList
 		}
 
 		statementBytes, err := json.Marshal(data["Statement"])
 		if err != nil {
 			errList = append(errList, err)
-			return nil, nil, nil, errList
+			return nil, nil, errList
 		}
 
 		finalStatement := strings.Trim(string(statementBytes), "[]")
-		currentLength += len(finalStatement)
+
+		// A policy without any statement (e.g. "Statement": [] or null)
+		// produces an empty string or the "null" literal after marshaling.
+		// Appending it would add a stray separator or a null entry into the
+		// combined policy document and make it invalid, skip such policy.
+		if finalStatement == "" || finalStatement == "null" {
+			continue
+		}
+
+		// Marshaling may expand characters (e.g. "<", ">", "&" become "\u003c"),
+		// so a single statement can exceed the maximum length even though the
+		// original policy document does not. Such policy cannot be combined,
+		// attach it directly to the user instead.
+		if len(finalStatement)+policyKeywordLength > policyMaxLength {
+			excludedPolicies = append(excludedPolicies, &policyDetail{
+				PolicyName:     attachedPolicy.PolicyName,
+				PolicyDocument: types.StringValue(tempPolicyDocument),
+			})
+			continue
+		}
+
+		// The "," separator is only counted between statements within the same
+		// combined policy document, it must be included in the length check
+		// otherwise the combined document will exceed the maximum length.
+		separatorLength := 0
+		if currentPolicyStatement != "" {
+			separatorLength = 1
+		}
 
 		// Before further proceeding the current policy, we need to add a number
 		// of 'policyKeywordLength' to simulate the total length of completed
 		// policy to check whether it is already execeeded the max character
-		// length of 6144.
-		if (currentLength + policyKeywordLength) > policyMaxLength {
-			currentPolicyStatement = strings.TrimSuffix(currentPolicyStatement, ",")
+		// length of 6144. The length of 'currentPolicyStatement' already
+		// includes every separator within it, so the whole combined document
+		// length is fully covered by this check.
+		if (len(currentPolicyStatement) + separatorLength + len(finalStatement) + policyKeywordLength) > policyMaxLength {
 			appendedPolicyStatement = append(appendedPolicyStatement, currentPolicyStatement)
-			currentPolicyStatement = finalStatement + ","
-			currentLength = len(finalStatement)
+			currentPolicyStatement = finalStatement
 		} else {
-			currentPolicyStatement += finalStatement + ","
+			if separatorLength > 0 {
+				currentPolicyStatement += ","
+			}
+			currentPolicyStatement += finalStatement
 		}
 	}
 
 	if len(currentPolicyStatement) > 0 {
-		currentPolicyStatement = strings.TrimSuffix(currentPolicyStatement, ",")
 		appendedPolicyStatement = append(appendedPolicyStatement, currentPolicyStatement)
 	}
 
@@ -657,10 +916,11 @@ func (r *ramPolicyResource) combinePolicyDocument(attachedPolicies []string) (co
 		combinedPolicyDocument = append(combinedPolicyDocument, fmt.Sprintf(`{"Version":"1","Statement":[%v]}`, policyStatement))
 	}
 
-	return combinedPolicyDocument, excludedPolicies, attachedPoliciesDetail, nil
+	return combinedPolicyDocument, excludedPolicies, nil
 }
 
-// readCombinedPolicy will read the combined policy details.
+// readCombinedPolicy fetches the current documents of the combined policies
+// recorded in the state and writes them back into the state. 
 //
 // Parameters:
 //   - state: The state configurations, it will directly update the value of the struct since it is a pointer.
@@ -691,7 +951,8 @@ func (r *ramPolicyResource) readCombinedPolicy(state *ramPolicyResourceModel) (n
 	return notExistErrs, nil
 }
 
-// readAttachedPolicy will read the attached policy details.
+// readAttachedPolicy fetches the current documents of the attached policies
+// recorded in the state and writes them back into the state.
 //
 // Parameters:
 //   - state: The state configurations, it will directly update the value of the struct since it is a pointer.
@@ -700,19 +961,14 @@ func (r *ramPolicyResource) readCombinedPolicy(state *ramPolicyResourceModel) (n
 //   - notExistError: List of allowed not exist errors to be used as warning messages instead, return nil if no errors.
 //   - unexpectedError: List of unexpected errors to be used as normal error messages, return nil if no errors.
 func (r *ramPolicyResource) readAttachedPolicy(state *ramPolicyResourceModel) (notExistErrs, unexpectedErrs []error) {
-	var policiesName []string
-	for _, policyName := range state.AttachedPolicies.Elements() {
-		policiesName = append(policiesName, strings.Trim(policyName.String(), "\""))
-	}
-
-	policyDetails, notExistErrs, unexpectedErrs := r.fetchPolicies(policiesName, []string{"Custom", "System"})
+	policyDetails, notExistErrs, unexpectedErrs := r.fetchPolicies(knownAttachedPolicies(state.AttachedPolicies), []string{"Custom", "System"})
 	if len(unexpectedErrs) > 0 {
 		return nil, unexpectedErrs
 	}
 
-	// If the combined policies not found from AliCloud, that it might be deleted
-	// from outside Terraform. Set the state to Unknown to trigger state changes
-	// and Update() function.
+	// If any attached policy is not found from AliCloud, it might be deleted
+	// from outside Terraform. Set the attached policies in the state to null
+	// to trigger state changes and the Update() function.
 	if len(notExistErrs) > 0 {
 		// This is to ensure Update() is called.
 		state.AttachedPolicies = types.ListNull(types.StringType)
@@ -722,11 +978,13 @@ func (r *ramPolicyResource) readAttachedPolicy(state *ramPolicyResourceModel) (n
 	return notExistErrs, nil
 }
 
-// fetchPolicies retrieve policy document through AliCloud SDK with backoff retry.
+// fetchPolicies is for every given policy name it retrieves the default policy version
+// document through the AliCloud SDK with backoff retry, trying the policy
+// types in order until the policy is found.
 //
 // Parameters:
 //   - policiesName: List of RAM policies name.
-//   - policyTypes: List of RAM policy types to retrieve.
+//   - policyTypes: List of RAM policy types to retrieve, tried in order.
 //
 // Returns:
 //   - policiesDetail: List of retrieved policies detail.
@@ -734,7 +992,7 @@ func (r *ramPolicyResource) readAttachedPolicy(state *ramPolicyResourceModel) (n
 //   - unexpectedError: List of unexpected errors to be used as normal error messages, return empty list if no errors.
 func (r *ramPolicyResource) fetchPolicies(policiesName []string, policyTypes []string) (policiesDetail []*policyDetail, notExistError, unexpectedError []error) {
 	for _, attachedPolicy := range policiesName {
-		getPolicyResponse := &alicloudRamClient.GetPolicyResponse{}
+		var getPolicyResponse *alicloudRamClient.GetPolicyResponse
 		var err error
 
 		getPolicy := func() error {
@@ -839,10 +1097,13 @@ func (r *ramPolicyResource) removePolicy(state *ramPolicyResourceModel) diag.Dia
 				PolicyName: tea.String(combinedPolicy.PolicyName.ValueString()),
 			}
 			if _, err := r.client.DetachPolicyFromUserWithOptions(detachPolicyFromUserRequest, runtime); err != nil {
-				// Ignore error where the policy is not attached
-				// to the user as it is intented to detach the
-				// policy from user.
-				if tea.StringValue(err.(*tea.SDKError).Code) != "EntityNotExist.User.Policy" {
+				detachErrCode := tea.StringValue(err.(*tea.SDKError).Code)
+				// Ignore the error where the policy is not attached to the
+				// user as it is intended to detach the policy from user, and
+				// the error where the user no longer exists (deleted outside
+				// of Terraform) as its attachments are gone as well, there is
+				// nothing to detach in both cases.
+				if detachErrCode != "EntityNotExist.User.Policy" && detachErrCode != "EntityNotExist.User" {
 					return handleAPIError(err)
 				}
 			}
@@ -861,6 +1122,56 @@ func (r *ramPolicyResource) removePolicy(state *ramPolicyResourceModel) diag.Dia
 			return diag.Diagnostics{
 				diag.NewErrorDiagnostic(
 					"[API ERROR] Failed to Delete Policy",
+					err.Error(),
+				),
+			}
+		}
+	}
+
+	// The excluded policies are not created by this resource, they are owned
+	// by others (system policies or custom policies managed elsewhere), so
+	// only detach them from the user and never delete them. The policy type
+	// is not recorded in state, so try both "Custom" and "System".
+	for _, excludedPolicy := range state.ExcludedPolicesDetail {
+		removeExcludedPolicy := func() error {
+			runtime := &util.RuntimeOptions{}
+			for _, policyType := range []string{"Custom", "System"} {
+				detachPolicyFromUserRequest := &alicloudRamClient.DetachPolicyFromUserRequest{
+					PolicyType: tea.String(policyType),
+					PolicyName: tea.String(excludedPolicy.PolicyName.ValueString()),
+					UserName:   tea.String(state.UserName.ValueString()),
+				}
+				if _, err := r.client.DetachPolicyFromUserWithOptions(detachPolicyFromUserRequest, runtime); err != nil {
+					detachErrCode := tea.StringValue(err.(*tea.SDKError).Code)
+					if detachErrCode == "EntityNotExist.Policy" {
+						// The policy does not exist with this type, continue
+						// to next policy type.
+						continue
+					}
+					if detachErrCode == "EntityNotExist.User.Policy" {
+						// The policy is not attached to the user, nothing to detach.
+						return nil
+					}
+					if detachErrCode == "EntityNotExist.User" {
+						// The user no longer exists (deleted outside of
+						// Terraform), its attachments are gone as well,
+						// nothing to detach.
+						return nil
+					}
+					return handleAPIError(err)
+				}
+				return nil
+			}
+			// The policy no longer exists (deleted outside of Terraform),
+			// its attachment to the user is gone as well, nothing to detach.
+			return nil
+		}
+		reconnectBackoff := backoff.NewExponentialBackOff()
+		reconnectBackoff.MaxElapsedTime = 30 * time.Second
+		if err := backoff.Retry(removeExcludedPolicy, reconnectBackoff); err != nil {
+			return diag.Diagnostics{
+				diag.NewErrorDiagnostic(
+					"[API ERROR] Failed to Detach Excluded Policy",
 					err.Error(),
 				),
 			}
@@ -893,6 +1204,45 @@ func (r *ramPolicyResource) attachPolicyToUser(state *ramPolicyResourceModel) (e
 				if tea.StringValue(err.(*tea.SDKError).Code) != "EntityAlreadyExists.User.Policy" {
 					return handleAPIError(err)
 				}
+			}
+		}
+
+		// The excluded policies are attached directly to the user instead of
+		// being combined. They can be system policies or custom policies,
+		// and the type is not recorded in state, so try "Custom" first and
+		// fall back to "System".
+		for _, excludedPolicy := range state.ExcludedPolicesDetail {
+			attached := false
+			var lastErr error
+			for _, policyType := range []string{"Custom", "System"} {
+				attachPolicyToUserRequest := &alicloudRamClient.AttachPolicyToUserRequest{
+					PolicyType: tea.String(policyType),
+					PolicyName: tea.String(excludedPolicy.PolicyName.ValueString()),
+					UserName:   tea.String(state.UserName.ValueString()),
+				}
+
+				runtime := &util.RuntimeOptions{}
+				_, err := r.client.AttachPolicyToUserWithOptions(attachPolicyToUserRequest, runtime)
+				if err == nil {
+					attached = true
+					break
+				}
+				if tea.StringValue(err.(*tea.SDKError).Code) == "EntityAlreadyExists.User.Policy" {
+					// The policy is already attached to the user.
+					attached = true
+					break
+				}
+				if tea.StringValue(err.(*tea.SDKError).Code) == "EntityNotExist.Policy" {
+					// The policy does not exist with this type, continue
+					// to next policy type.
+					lastErr = err
+					continue
+				}
+				return handleAPIError(err)
+			}
+			if !attached {
+				// The policy does not exist as either Custom or System policy.
+				return handleAPIError(lastErr)
 			}
 		}
 		return nil

@@ -31,6 +31,7 @@ resource "st-alicloud_ram_policy" "ram_policy" {
 
 - `attached_policies_detail` (Attributes List) A list of policies. Used to compare whether policy has been changed outside of Terraform (see [below for nested schema](#nestedatt--attached_policies_detail))
 - `combined_policies_detail` (Attributes List) A list of combined policies that are attached to users. (see [below for nested schema](#nestedatt--combined_policies_detail))
+- `excluded_policies_detail` (Attributes List) A list of policies that cannot be combined because a single statement already exceeds the maximum policy document length, they are attached directly to the user instead. (see [below for nested schema](#nestedatt--excluded_policies_detail))
 - `policies` (Attributes List) [Deprecated] A list of policies. (see [below for nested schema](#nestedatt--policies))
 
 <a id="nestedatt--attached_policies_detail"></a>
@@ -44,6 +45,15 @@ Read-Only:
 
 <a id="nestedatt--combined_policies_detail"></a>
 ### Nested Schema for `combined_policies_detail`
+
+Read-Only:
+
+- `policy_document` (String) The policy document of the RAM policy.
+- `policy_name` (String) The policy name.
+
+
+<a id="nestedatt--excluded_policies_detail"></a>
+### Nested Schema for `excluded_policies_detail`
 
 Read-Only:
 
